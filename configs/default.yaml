@@ -1,0 +1,16 @@
+video:
+  sample_fps: 1.0          # Extract 1 frame per second
+  max_frames: 120          # Safety cap for long videos
+
+clip:
+  model_name: "ViT-B-32"
+  pretrained: "laion2b_s34b_b79k"
+  batch_size: 32
+  device: "auto"           # "auto", "cpu", or "cuda"
+
+retrieval:
+  top_k: 5
+
+cache:
+  enabled: true
+  cache_dir: "./cache"

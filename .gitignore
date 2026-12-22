@@ -1,0 +1,16 @@
+
+# Project artifacts
+.venv/
+data/
+cache/
+results/
+__pycache__/
+*.pyc
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.faiss
+*.npy
+*.pt
+*.safetensors
