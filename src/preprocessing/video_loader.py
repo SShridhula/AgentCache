@@ -14,23 +14,18 @@ class FrameData:
     image: Image.Image
 
 
-def compute_video_hash(video_path: str | Path, chunk_size: int = 1024 * 1024) -> str:
-    """Fast deterministic hash using file size + first/last 1MB chunks."""
+def compute_video_hash(video_path, chunk_size=1024 * 1024):
     path = Path(video_path)
+
     if not path.exists():
         raise FileNotFoundError(f"Video not found: {path}")
 
-    file_size = path.stat().st_size
     hasher = hashlib.sha256()
-    hasher.update(str(file_size).encode("utf-8"))
-
     with path.open("rb") as f:
-        hasher.update(f.read(chunk_size))
-        if file_size > chunk_size:
-            f.seek(max(0, file_size - chunk_size))
-            hasher.update(f.read(chunk_size))
+        while chunk := f.read(chunk_size):
+            hasher.update(chunk)
 
-    return hasher.hexdigest()[:16]
+    return hasher.hexdigest()
 
 
 def extract_frames(

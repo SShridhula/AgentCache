@@ -1,11 +1,11 @@
 import argparse
-from pathlib import Path
 
 import yaml
 
 from .preprocessing.video_loader import extract_frames
 from .preprocessing.embedder import CLIPEmbedder
 from .preprocessing.vector_store import FaissVectorStore, FrameMetadata
+from .cache.embedding_cache import EmbeddingCache
 
 from .agents import (
     RetrievalAgent,
@@ -45,36 +45,75 @@ def run_pipeline(
         device=config["clip"]["device"]
     )
 
-    # 4. Generate image embeddings.
-    images = [frame.image for frame in frames]
-
-    embeddings = embedder.encode_images(
-        images,
-        batch_size=config["clip"]["batch_size"]
+    # 4. Initialize embedding cache.
+    cache = EmbeddingCache(
+        config["cache"]["cache_dir"]
     )
 
-    print(f"Generated embeddings: {embeddings.shape}")
+    cache_path = cache.get_cache_path(
+        video_path=video_path,
+        sample_fps=config["video"]["sample_fps"],
+        max_frames=config["video"]["max_frames"],
+        model_name=config["clip"]["model_name"],
+        pretrained=config["clip"]["pretrained"]
+    )
 
-    # 5. Create FAISS vector store.
-    store = FaissVectorStore(dim=embeddings.shape[1])
+    cached_data = None
 
-    metadata = [
-        FrameMetadata(
-            frame_id=frame.frame_id,
-            timestamp_sec=frame.timestamp_sec
-        )
-        for frame in frames
-    ]
-
-    store.add(embeddings, metadata)
-
-    # 6. Save FAISS index and metadata.
+    # 5. Check for previously cached embeddings.
     if config["cache"]["enabled"]:
-        store.save(config["cache"]["cache_dir"])
+        cached_data = cache.load(cache_path)
+
+    # 6. Cache miss: generate embeddings and build FAISS index.
+    if cached_data is None:
+
+        print("\nEmbedding cache MISS.")
+        print("Generating image embeddings...")
+
+        images = [frame.image for frame in frames]
+
+        embeddings = embedder.encode_images(
+            images,
+            batch_size=config["clip"]["batch_size"]
+        )
+
+        print(f"Generated embeddings: {embeddings.shape}")
+
+        store = FaissVectorStore(
+            dim=embeddings.shape[1]
+        )
+
+        metadata = [
+            FrameMetadata(
+                frame_id=frame.frame_id,
+                timestamp_sec=frame.timestamp_sec
+            )
+            for frame in frames
+        ]
+
+        store.add(embeddings, metadata)
+
+        # Save embeddings and FAISS index.
+        if config["cache"]["enabled"]:
+            cache.save(
+                cache_path,
+                store,
+                embeddings
+            )
+
+    # 7. Cache hit: reuse saved embeddings and FAISS index.
+    else:
+
+        print("\nEmbedding cache HIT.")
+        print("Reusing saved embeddings and FAISS index.")
+
+        store, embeddings = cached_data
+
+        print(f"Loaded embeddings: {embeddings.shape}")
 
     print("\nVideo preprocessing complete.")
 
-    # 7. Initialize Retrieval Agent.
+    # 8. Initialize Retrieval Agent.
     retrieval_agent = RetrievalAgent(
         embedder=embedder,
         vector_store=store,
@@ -82,16 +121,16 @@ def run_pipeline(
         top_k=config["retrieval"]["top_k"]
     )
 
-    # 8. Initialize Vision Agent.
+    # 9. Initialize Vision Agent.
     vision_agent = VisionAgent()
 
-    # 9. Initialize Reasoning Agent.
+    # 10. Initialize Reasoning Agent.
     reasoning_agent = ReasoningAgent()
 
-    # 10. Initialize Critic Agent.
+    # 11. Initialize Critic Agent.
     critic_agent = CriticAgent()
 
-    # 11. Initialize orchestrator.
+    # 12. Initialize orchestrator.
     orchestrator = AgentOrchestrator(
         retrieval_agent=retrieval_agent,
         vision_agent=vision_agent,
@@ -99,10 +138,10 @@ def run_pipeline(
         critic_agent=critic_agent
     )
 
-    # 12. Execute the multi-agent system.
+    # 13. Execute the multi-agent system.
     result = orchestrator.run(question)
 
-    # 13. Display final result.
+    # 14. Display final result.
     print("\n" + "=" * 50)
     print("AGENTCACHE FINAL RESULT")
     print("=" * 50)

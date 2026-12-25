@@ -2,7 +2,7 @@
 # Project artifacts
 .venv/
 data/
-cache/
+/cache/
 results/
 __pycache__/
 *.pyc
