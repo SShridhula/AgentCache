@@ -1,13 +1,16 @@
+
 from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 
 
-# Maximum number of retries after the initial attempt
 MAX_RETRIES = 2
 
+
 class AgentState(TypedDict, total=False):
+
     # User input
     question: str
+    cache_key: str
 
     # Agent outputs
     retrieved_frames: list
@@ -20,7 +23,7 @@ class AgentState(TypedDict, total=False):
     retry_count: int
 
 
-class LangGraphOrchestrator:
+class AgentOrchestrator:
 
     def __init__(
         self,
@@ -29,6 +32,7 @@ class LangGraphOrchestrator:
         reasoning_agent,
         critic_agent
     ):
+
         self.retrieval_agent = retrieval_agent
         self.vision_agent = vision_agent
         self.reasoning_agent = reasoning_agent
@@ -57,7 +61,13 @@ class LangGraphOrchestrator:
     def describe(self, state: AgentState):
 
         observations = self.vision_agent.run(
-            state["retrieved_frames"]
+            retrieved_frames=state["retrieved_frames"],
+
+            # Pass VLM cache into Vision Agent
+            vlm_cache=state.get("vlm_cache"),
+
+            # Identify the correct video's cache
+            cache_key=state.get("cache_key")
         )
 
         return {
@@ -101,8 +111,9 @@ class LangGraphOrchestrator:
 
             feedback = result.get(
                 "feedback",
-                "The answer is not sufficiently supported by the visual evidence. "
-                "Reconsider the observations and revise the answer."
+                "The answer is not sufficiently supported by "
+                "the visual evidence. Reconsider the observations "
+                "and revise the answer."
             )
 
             updates["feedback"] = feedback
@@ -146,16 +157,13 @@ class LangGraphOrchestrator:
 
         builder = StateGraph(AgentState)
 
-        # Register nodes
         builder.add_node("retrieve", self.retrieve)
         builder.add_node("describe", self.describe)
         builder.add_node("reason", self.reason)
         builder.add_node("verify", self.verify)
 
-        # Starting edge
         builder.add_edge(START, "retrieve")
 
-        # Retrieval conditional routing
         builder.add_conditional_edges(
             "retrieve",
             self.check_retrieval,
@@ -165,11 +173,9 @@ class LangGraphOrchestrator:
             }
         )
 
-        # Sequential agent execution
         builder.add_edge("describe", "reason")
         builder.add_edge("reason", "verify")
 
-        # Critic conditional routing
         builder.add_conditional_edges(
             "verify",
             self.check_critic,
@@ -186,11 +192,20 @@ class LangGraphOrchestrator:
     # RUN GRAPH
     # ----------------------------------
 
-    def run(self, question: str):
+    def run(
+        self,
+        question: str,
+        vlm_cache=None,
+        vlm_cache_key=None
+    ):
 
         initial_state = {
             "question": question,
-            "retry_count": 0
+            "retry_count": 0,
+
+            # VLM caching context
+            "vlm_cache": vlm_cache,
+            "cache_key": vlm_cache_key,
         }
 
         result = self.graph.invoke(
