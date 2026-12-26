@@ -5,7 +5,6 @@ class CriticAgent:
     def run(self, reasoning_result):
 
         answer = reasoning_result["answer"]
-
         observations = reasoning_result["observations"]
 
         # Combine all visual descriptions.
@@ -35,7 +34,6 @@ class CriticAgent:
             coverage = 0.0
         else:
             matched_words = answer_words.intersection(evidence_words)
-
             coverage = len(matched_words) / len(answer_words)
 
         # Check timestamps mentioned in the answer.
@@ -65,10 +63,38 @@ class CriticAgent:
             and bool(observations)
         )
 
+        # Give the Reasoning Agent guidance if verification fails.
+        feedback = None
+
+        if not verified:
+            issues = []
+
+            if coverage < 0.25:
+                issues.append(
+                    "The answer contains claims with insufficient "
+                    "word overlap with the visual observations. "
+                    "Use details directly supported by the observations."
+                )
+
+            if unsupported_timestamps:
+                issues.append(
+                    "The answer includes timestamps that do not match "
+                    "the available observations. Correct or remove them."
+                )
+
+            if not observations:
+                issues.append(
+                    "No visual observations are available. "
+                    "Do not make unsupported claims."
+                )
+
+            feedback = " ".join(issues)
+
         return {
             "answer": answer,
             "verified": verified,
             "evidence_coverage": round(coverage, 3),
             "unsupported_timestamps": unsupported_timestamps,
-            "supporting_frames": timestamps
+            "supporting_frames": timestamps,
+            "feedback": feedback,
         }
