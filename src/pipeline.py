@@ -6,6 +6,7 @@ from .preprocessing.video_loader import extract_frames
 from .preprocessing.embedder import CLIPEmbedder
 from .preprocessing.vector_store import FaissVectorStore, FrameMetadata
 from .cache.embedding_cache import EmbeddingCache
+from .cache.vlm_cache import VLMCache
 
 from .agents import (
     RetrievalAgent,
@@ -123,6 +124,17 @@ def run_pipeline(
 
     # 9. Initialize Vision Agent.
     vision_agent = VisionAgent()
+    vlm_cache = VLMCache(
+        cache_root=config["cache"]["cache_dir"],
+        enabled=config["cache"]["enabled"],
+    )
+    vlm_cache_key = vlm_cache.get_cache_key(
+        video_path=video_path,
+        sample_fps=config["video"]["sample_fps"],
+        max_frames=config["video"]["max_frames"],
+        vlm_model_name=vision_agent.model_name,
+        prompt_version=vision_agent.PROMPT_VERSION,
+    )
 
     # 10. Initialize Reasoning Agent.
     reasoning_agent = ReasoningAgent()
@@ -139,7 +151,11 @@ def run_pipeline(
     )
 
     # 13. Execute the multi-agent system.
-    result = orchestrator.run(question)
+    result = orchestrator.run(
+        question,
+        vlm_cache=vlm_cache,
+        vlm_cache_key=vlm_cache_key,
+    )
 
     # 14. Display final result.
     print("\n" + "=" * 50)
@@ -159,6 +175,12 @@ def run_pipeline(
             f"{observation['timestamp_sec']}s: "
             f"{observation['description']}"
         )
+    print(
+        f"\nVLM Cache -> Hits: {vlm_cache.stats.hits} | "
+        f"Misses: {vlm_cache.stats.misses} | "
+        f"Calls Avoided: {vlm_cache.stats.calls_avoided} "
+        f"({vlm_cache.stats.hit_rate:.0%})"
+    )
 
     return result
 

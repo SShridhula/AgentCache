@@ -9,10 +9,13 @@ class ReasoningAgent:
         model_name="Qwen/Qwen2.5-1.5B-Instruct",
         device=None
     ):
-
         self.device = device or (
             "cuda" if torch.cuda.is_available() else "cpu"
         )
+
+        dtype = torch.float16 if self.device in ("cuda", "mps") else torch.float32
+        self.model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype).to(self.device)
+
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
 
@@ -41,10 +44,10 @@ class ReasoningAgent:
                 "role": "system",
                 "content": (
                     "You are a video analysis reasoning agent. "
-                    "Answer questions using only the provided visual "
-                    "observations. Connect events chronologically when "
-                    "relevant. Do not invent details or assume events "
-                    "that are not supported by the observations. "
+                    "Answer questions using ONLY the provided visual observations. "
+                    "Connect events chronologically when relevant. "
+                    "NEVER invent specific numbers or counts that are not stated in the observations—"
+                    "if the observations only say 'many' or 'a crowd', report that scale instead of guessing a small number. "
                     "Include timestamps when making claims."
                 )
             },
