@@ -9,18 +9,10 @@ import numpy as np
 import yaml
 from datasets import Video, load_dataset
 
-from src.agents import (
-    AgentOrchestrator,
-    CriticAgent,
-    ReasoningAgent,
-    RetrievalAgent,
-    VisionAgent,
-)
-from src.cache.embedding_cache import EmbeddingCache
+from src.agents import AgentOrchestrator, RetrievalAgent
 from src.metrics.gpu_profiler import GPUProfiler
-from src.preprocessing.embedder import CLIPEmbedder
-from src.preprocessing.vector_store import FaissVectorStore, FrameMetadata
-from src.preprocessing.video_loader import extract_frames
+from src.models import get_models
+from src.pipeline import make_vlm_cache, prepare_video
 
 LETTERS = ["A", "B", "C", "D", "E"]
 
@@ -95,16 +87,10 @@ def main():
 
     items = load_test_videos(num_videos=args.num_videos, max_q=args.max_q)
 
-    print("Loading CLIP, VisionAgent, ReasoningAgent, and CriticAgent on GPU...")
-    embedder = CLIPEmbedder(
-        model_name=cfg["clip"]["model_name"],
-        pretrained=cfg["clip"]["pretrained"],
-        device=cfg["clip"]["device"],
-    )
-    vision_agent = VisionAgent()
-    reasoning_agent = ReasoningAgent()
-    critic_agent = CriticAgent()
-    emb_cache = EmbeddingCache(cfg["cache"]["cache_dir"])
+    models, model_load_sec = get_models(cfg)
+
+    # One VLM cache for the whole run; each video gets its own key inside it
+    vlm_cache = None
 
     profiler = GPUProfiler(device_index=0)
     profiler.start()
@@ -117,6 +103,7 @@ def main():
     correct_count = 0
     verified_count = 0
     retries_total = 0
+    stage_totals = defaultdict(float)
 
     t_all = time.perf_counter()
 
@@ -125,30 +112,30 @@ def main():
         vpath = item["video_path"]
 
         # 1. Extract + Embedding Cache
-        frames = extract_frames(vpath, cfg["video"]["sample_fps"], cfg["video"]["max_frames"])
-        cpath = emb_cache.get_cache_path(
-            vpath, cfg["video"]["sample_fps"], cfg["video"]["max_frames"],
-            cfg["clip"]["model_name"], cfg["clip"]["pretrained"],
-        )
-        cached = emb_cache.load(cpath) if cfg["cache"]["enabled"] else None
-        if cached is None:
-            is_clip_hit = False
-            embs = embedder.encode_images([f.image for f in frames], batch_size=cfg["clip"]["batch_size"])
-            store = FaissVectorStore(dim=embs.shape[1])
-            store.add(embs, [FrameMetadata(f.frame_id, f.timestamp_sec) for f in frames])
-            if cfg["cache"]["enabled"]:
-                emb_cache.save(cpath, store, embs)
-        else:
-            is_clip_hit = True
-            clip_hits += 1
-            store, _ = cached
+        frames, store, is_clip_hit, timings = prepare_video(vpath, cfg, models.embedder)
+        clip_hits += int(is_clip_hit)
 
-        # 2. Run Multi-Agent Orchestrator
-        ret_agent = RetrievalAgent(embedder, store, frames, top_k=cfg["retrieval"]["top_k"])
-        orchestrator = AgentOrchestrator(ret_agent, vision_agent, reasoning_agent, critic_agent)
-        res = orchestrator.run(format_mc_prompt(item))
+        # 2. VLM cache key for this video (shared cache instance keeps run-wide stats)
+        t_setup = time.perf_counter()
+        vlm_cache, vlm_key = make_vlm_cache(vpath, cfg, models.vision_agent, vlm_cache=vlm_cache)
+        timings["cache_setup"] = time.perf_counter() - t_setup
+        vlm_hits_before = vlm_cache.stats.hits
+        vlm_misses_before = vlm_cache.stats.misses
+
+        # 3. Run Multi-Agent Orchestrator
+        ret_agent = RetrievalAgent(models.embedder, store, frames, top_k=cfg["retrieval"]["top_k"])
+        orchestrator = AgentOrchestrator(
+            ret_agent, models.vision_agent, models.reasoning_agent, models.critic_agent
+        )
+        res = orchestrator.run(format_mc_prompt(item), vlm_cache=vlm_cache, vlm_cache_key=vlm_key)
+        timings.update(res.get("timings", {}))
+        vlm_hits = vlm_cache.stats.hits - vlm_hits_before
+        vlm_misses = vlm_cache.stats.misses - vlm_misses_before
 
         dt = time.perf_counter() - t0
+        timings["total"] = dt
+        for stage, seconds in timings.items():
+            stage_totals[stage] += seconds
         latencies.append(dt)
         (warm_latencies if is_clip_hit else cold_latencies).append(dt)
 
@@ -178,7 +165,10 @@ def main():
             "evidence_coverage": res.get("evidence_coverage"),
             "retries": retries,
             "clip_cache_hit": is_clip_hit,
+            "vlm_cache_hits": vlm_hits,
+            "vlm_cache_misses": vlm_misses,
             "latency_sec": round(dt, 3),
+            "timings": {k: round(v, 3) for k, v in timings.items()},
         })
 
     total_time = time.perf_counter() - t_all
@@ -187,6 +177,7 @@ def main():
 
     summary = {
         "num_questions": n,
+        "model_load_sec": round(model_load_sec, 2),
         "total_time_sec": round(total_time, 2),
         "avg_latency_sec": round(float(np.mean(latencies)), 2),
         "p95_latency_sec": round(float(np.percentile(latencies, 95)), 2),
@@ -197,6 +188,10 @@ def main():
         "clip_cache_hit_rate": round(clip_hits / n, 3),
         "critic_verified_rate": round(verified_count / n, 3),
         "avg_retries_per_query": round(retries_total / n, 2),
+        "vlm_cache_hits": vlm_cache.stats.hits if vlm_cache else 0,
+        "vlm_cache_misses": vlm_cache.stats.misses if vlm_cache else 0,
+        "vlm_cache_hit_rate": round(vlm_cache.stats.hit_rate, 3) if vlm_cache else 0.0,
+        "avg_stage_sec": {k: round(v / n, 3) for k, v in stage_totals.items()},
         **gpu_stats,
         "outputs": logs,
     }

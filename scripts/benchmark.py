@@ -1,54 +1,107 @@
-import argparse
-import shutil
-import time
+"""Time the pipeline in three situations on one video.
 
-import yaml
+1. cold:         no caches for this video (first question ever)
+2. new_question: caches exist, different question (realistic follow-up)
+3. repeat:       exact same question as the cold run
+
+Models are loaded once before timing, so model load is reported on its own
+line and is not counted in any run.
+"""
+
+import argparse
+import json
+import shutil
+from pathlib import Path
 
 from src.cache.embedding_cache import EmbeddingCache
-from src.pipeline import run_pipeline
+from src.models import get_models, load_config
+from src.pipeline import make_vlm_cache, run_pipeline
 
 
-def benchmark(video_path, question, config_path):
-    with open(config_path, "r") as f:
-        config = yaml.safe_load(f)
+STAGES = [
+    "frame_extract", "clip", "cache_setup",
+    "retrieval", "vision", "reasoning", "critic", "total",
+]
 
-    cache = EmbeddingCache(config["cache"]["cache_dir"])
 
-    cache_path = cache.get_cache_path(
+def clear_video_caches(video_path, config, vision_agent):
+    """Delete this video's embedding cache and VLM description cache."""
+    emb_cache = EmbeddingCache(config["cache"]["cache_dir"])
+    emb_path = emb_cache.get_cache_path(
         video_path=video_path,
         sample_fps=config["video"]["sample_fps"],
         max_frames=config["video"]["max_frames"],
         model_name=config["clip"]["model_name"],
         pretrained=config["clip"]["pretrained"],
     )
+    if emb_path.exists():
+        shutil.rmtree(emb_path)
 
-    # Remove this video's cache to guarantee a cold run
-    if cache_path.exists():
-        shutil.rmtree(cache_path)
+    vlm_cache, key = make_vlm_cache(video_path, config, vision_agent)
+    vlm_cache.clear(key)
 
-    print("\n--- Cold run: cache miss ---")
-    start = time.perf_counter()
 
-    run_pipeline(video_path, question, config_path)
+def benchmark(video_path, question, followup, config_path, output=None):
+    config = load_config(config_path)
+    models, load_time = get_models(config)
 
-    cold_time = time.perf_counter() - start
+    clear_video_caches(video_path, config, models.vision_agent)
 
-    print("\n--- Warm run: cache hit ---")
-    start = time.perf_counter()
+    runs = {}
+    for name, q in [
+        ("cold", question),
+        ("new_question", followup),
+        ("repeat", question),
+    ]:
+        print(f"\n--- {name} run ---")
+        result = run_pipeline(
+            video_path, q, config_path, models=models, verbose=False
+        )
+        runs[name] = {
+            "question": q,
+            "answer": result["answer"],
+            "retries": result.get("retry_count", 0),
+            "embedding_cache_hit": result["embedding_cache_hit"],
+            "vlm_cache_hits": result["vlm_cache_hits"],
+            "vlm_cache_misses": result["vlm_cache_misses"],
+            "timings": {k: round(v, 3) for k, v in result["timings"].items()},
+        }
 
-    run_pipeline(video_path, question, config_path)
+    print("\n" + "=" * 62)
+    print("BENCHMARK RESULTS (seconds)")
+    print("=" * 62)
+    print(f"Model load (once per process): {load_time:.2f}s\n")
+    print(f"{'stage':14s}" + "".join(f"{n:>16s}" for n in runs))
+    for stage in STAGES:
+        print(
+            f"{stage:14s}"
+            + "".join(f"{r['timings'].get(stage, 0.0):16.2f}" for r in runs.values())
+        )
+    print(f"{'retries':14s}" + "".join(f"{r['retries']:16d}" for r in runs.values()))
+    print(
+        f"{'vlm hits/miss':14s}"
+        + "".join(
+            f"{str(r['vlm_cache_hits']) + '/' + str(r['vlm_cache_misses']):>16s}"
+            for r in runs.values()
+        )
+    )
 
-    warm_time = time.perf_counter() - start
+    cold = runs["cold"]["timings"]["total"]
+    for name in ("new_question", "repeat"):
+        warm = runs[name]["timings"]["total"]
+        if warm > 0:
+            print(f"\nSpeedup cold -> {name}: {cold / warm:.2f}x")
 
-    print("\n--- Benchmark Results ---")
-    print(f"Cold run: {cold_time:.2f} seconds")
-    print(f"Warm run: {warm_time:.2f} seconds")
+    if output:
+        out_path = Path(output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps({"model_load_sec": round(load_time, 3), "runs": runs}, indent=2),
+            encoding="utf-8",
+        )
+        print(f"\nSaved results to {out_path}")
 
-    if warm_time > 0:
-        speedup = cold_time / warm_time
-        print(f"Speedup: {speedup:.2f}x")
-
-    print(f"Time saved: {cold_time - warm_time:.2f} seconds")
+    return runs
 
 
 if __name__ == "__main__":
@@ -57,14 +110,19 @@ if __name__ == "__main__":
     parser.add_argument("--video", required=True)
     parser.add_argument("--question", required=True)
     parser.add_argument(
-        "--config",
-        default="configs/default.yaml"
+        "--followup",
+        default="What objects are visible at the end of the video?",
+        help="Different question used for the new_question run",
     )
+    parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("--output", default="results/benchmark.json")
 
     args = parser.parse_args()
 
     benchmark(
         args.video,
         args.question,
-        args.config
+        args.followup,
+        args.config,
+        args.output,
     )

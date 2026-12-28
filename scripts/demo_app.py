@@ -2,38 +2,13 @@ import time
 from pathlib import Path
 
 import gradio as gr
-import yaml
 
-from src.agents import CriticAgent, ReasoningAgent, RetrievalAgent, VisionAgent
-from src.cache.embedding_cache import EmbeddingCache
-from src.preprocessing.embedder import CLIPEmbedder
-from src.preprocessing.vector_store import FaissVectorStore, FrameMetadata
-from src.preprocessing.video_loader import extract_frames
+from src.agents import AgentOrchestrator, RetrievalAgent
+from src.models import get_models, load_config
+from src.pipeline import make_vlm_cache, prepare_video
 
 
-# Keep models loaded once per app session instead of reloading every question
-_SESSION_MODELS = {}
-
-
-def load_models(config_path: str = "configs/default.yaml") -> dict:
-    if _SESSION_MODELS:
-        return _SESSION_MODELS
-
-    with open(config_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-
-    print("Loading CLIP, VisionAgent, ReasoningAgent, and CriticAgent...")
-    _SESSION_MODELS["config"] = cfg
-    _SESSION_MODELS["embedder"] = CLIPEmbedder(
-        model_name=cfg["clip"]["model_name"],
-        pretrained=cfg["clip"]["pretrained"],
-        device=cfg["clip"]["device"],
-    )
-    _SESSION_MODELS["vision_agent"] = VisionAgent()
-    _SESSION_MODELS["reasoning_agent"] = ReasoningAgent()
-    _SESSION_MODELS["critic_agent"] = CriticAgent()
-    print("All models loaded.")
-    return _SESSION_MODELS
+CONFIG = load_config("configs/default.yaml")
 
 
 def _normalize_video_path(video_input) -> str | None:
@@ -51,87 +26,58 @@ def run_demo_query(video_input, question: str, use_cache: bool, top_k: int):
     if not question or not question.strip():
         return "Please enter a question.", "", [], [], ""
 
-    models = load_models()
-    cfg = models["config"]
-    embedder = models["embedder"]
     t_start = time.perf_counter()
+    models, model_load = get_models(CONFIG)
 
-    # 1. Frame Extraction + CLIP Embedding Cache
-    t0 = time.perf_counter()
-    frames = extract_frames(
-        video_path,
-        sample_fps=cfg["video"]["sample_fps"],
-        max_frames=cfg["video"]["max_frames"],
+    # 1. Frame extraction + CLIP embedding cache
+    frames, store, embedding_hit, timings = prepare_video(
+        video_path, CONFIG, models.embedder, use_cache=use_cache
     )
-    cache = EmbeddingCache(cfg["cache"]["cache_dir"])
-    cache_path = cache.get_cache_path(
-        video_path=video_path,
-        sample_fps=cfg["video"]["sample_fps"],
-        max_frames=cfg["video"]["max_frames"],
-        model_name=cfg["clip"]["model_name"],
-        pretrained=cfg["clip"]["pretrained"],
-    )
+    cache_status = "HIT (reused saved FAISS)" if embedding_hit else "MISS (computed CLIP + FAISS)"
 
-    cached_data = cache.load(cache_path) if use_cache else None
-    if cached_data is None:
-        cache_status = "MISS (computed CLIP + FAISS)"
-        images = [f.image for f in frames]
-        embeddings = embedder.encode_images(images, batch_size=cfg["clip"]["batch_size"])
-        store = FaissVectorStore(dim=embeddings.shape[1])
-        metadata = [
-            FrameMetadata(frame_id=f.frame_id, timestamp_sec=f.timestamp_sec)
-            for f in frames
-        ]
-        store.add(embeddings, metadata)
-        if use_cache:
-            cache.save(cache_path, store, embeddings)
-    else:
-        cache_status = "HIT (reused saved FAISS)"
-        store, _ = cached_data
-    t_preprocess = time.perf_counter() - t0
-
-    # 2. Retrieval Agent
+    # 2. VLM description cache (the checkbox turns both caches on or off)
     t0 = time.perf_counter()
+    vlm_cache, vlm_cache_key = make_vlm_cache(
+        video_path, CONFIG, models.vision_agent, use_cache=use_cache
+    )
+    t_cache_setup = time.perf_counter() - t0
+
+    # 3. Retrieval -> Vision -> Reasoning -> Critic (with retries) via LangGraph
     retrieval_agent = RetrievalAgent(
-        embedder=embedder,
+        embedder=models.embedder,
         vector_store=store,
         frames=frames,
         top_k=int(top_k),
     )
-    retrieved_frames = retrieval_agent.run(question)
-    t_retrieval = time.perf_counter() - t0
-
-    if not retrieved_frames:
-        return "No relevant frames found.", "Status: UNVERIFIED", [], [], ""
-
-    # 3. Vision Agent
-    t0 = time.perf_counter()
-    observations = models["vision_agent"].run(retrieved_frames)
-    t_vision = time.perf_counter() - t0
-
-    # 4. Reasoning Agent
-    t0 = time.perf_counter()
-    reasoning_result = models["reasoning_agent"].run(question, observations)
-    t_reasoning = time.perf_counter() - t0
-
-    # 5. Critic Agent
-    t0 = time.perf_counter()
-    verification = models["critic_agent"].run(reasoning_result)
-    t_critic = time.perf_counter() - t0
-
+    orchestrator = AgentOrchestrator(
+        retrieval_agent=retrieval_agent,
+        vision_agent=models.vision_agent,
+        reasoning_agent=models.reasoning_agent,
+        critic_agent=models.critic_agent,
+    )
+    result = orchestrator.run(
+        question, vlm_cache=vlm_cache, vlm_cache_key=vlm_cache_key
+    )
+    timings.update(result["timings"])
     t_total = time.perf_counter() - t_start
 
+    observations = result["timeline"]
+    if not observations:
+        return "No relevant frames found.", "Status: UNVERIFIED", [], [], ""
+
     # Format outputs for UI
-    badge = "VERIFIED" if verification["verified"] else "NEEDS REVIEW"
+    badge = "VERIFIED" if result["verified"] else "NEEDS REVIEW"
     critic_md = (
         f"**Critic Status:** `{badge}`  \n"
-        f"**Evidence Coverage:** `{verification['evidence_coverage']:.1%}`  \n"
-        f"**Unsupported Timestamps:** `{verification['unsupported_timestamps'] or 'None'}`"
+        f"**Evidence Coverage:** `{result['evidence_coverage']:.1%}`  \n"
+        f"**Unsupported Timestamps:** `{result['unsupported_timestamps'] or 'None'}`  \n"
+        f"**Retries:** `{result['retry_count']}`"
     )
 
+    frame_images = {f.frame_id: f.image for f in frames}
     gallery_items = [
-        (f["image"], f"Frame {f['frame_id']} | t={f['timestamp_sec']}s | sim={f['score']:.3f}")
-        for f in retrieved_frames
+        (frame_images[obs["frame_id"]], f"Frame {obs['frame_id']} | t={obs['timestamp_sec']}s | sim={obs['score']:.3f}")
+        for obs in observations
     ]
 
     timeline_rows = [
@@ -139,18 +85,22 @@ def run_demo_query(video_input, question: str, use_cache: bool, top_k: int):
         for obs in observations
     ]
 
+    vlm_hits, vlm_misses = vlm_cache.stats.hits, vlm_cache.stats.misses
     telemetry_md = (
         f"| Pipeline Stage | Latency (s) |\n"
         f"| :--- | :--- |\n"
-        f"| Preprocessing + CLIP Cache (`{cache_status}`) | `{t_preprocess:.3f}s` |\n"
-        f"| Retrieval Agent (FAISS) | `{t_retrieval:.3f}s` |\n"
-        f"| Vision Agent (SmolVLM × {len(retrieved_frames)} frames) | `{t_vision:.3f}s` |\n"
-        f"| Reasoning Agent (Qwen2.5) | `{t_reasoning:.3f}s` |\n"
-        f"| Critic Agent | `{t_critic:.3f}s` |\n"
+        f"| Model load (first question only) | `{model_load:.3f}s` |\n"
+        f"| Frame extraction | `{timings['frame_extract']:.3f}s` |\n"
+        f"| CLIP embeddings (`{cache_status}`) | `{timings['clip']:.3f}s` |\n"
+        f"| VLM cache setup | `{t_cache_setup:.3f}s` |\n"
+        f"| Retrieval Agent (FAISS) | `{timings['retrieval']:.3f}s` |\n"
+        f"| Vision Agent (SmolVLM, {vlm_hits} cached / {vlm_misses} new) | `{timings['vision']:.3f}s` |\n"
+        f"| Reasoning Agent (Qwen2.5, {result['retry_count'] + 1} call(s)) | `{timings['reasoning']:.3f}s` |\n"
+        f"| Critic Agent | `{timings['critic']:.3f}s` |\n"
         f"| **Total End-to-End** | **`{t_total:.3f}s`** |"
     )
 
-    return verification["answer"], critic_md, gallery_items, timeline_rows, telemetry_md
+    return result["answer"], critic_md, gallery_items, timeline_rows, telemetry_md
 
 
 with gr.Blocks(title="AgentCache Demo") as demo:
@@ -166,7 +116,7 @@ with gr.Blocks(title="AgentCache Demo") as demo:
                 lines=2,
             )
             with gr.Row():
-                cache_toggle = gr.Checkbox(label="Enable Embedding Cache", value=True)
+                cache_toggle = gr.Checkbox(label="Enable Caches (CLIP + VLM)", value=True)
                 topk_slider = gr.Slider(minimum=1, maximum=10, value=5, step=1, label="Top-K Frames")
             submit_btn = gr.Button("Run Agents", variant="primary")
 

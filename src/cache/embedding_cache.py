@@ -54,8 +54,6 @@ class EmbeddingCache:
         if not all(path.exists() for path in required_files):
             return None
 
-        print("Embedding cache hit. Loading saved FAISS index.")
-
         store = FaissVectorStore.load(cache_path)
         embeddings = np.load(cache_path / "embeddings.npy")
 

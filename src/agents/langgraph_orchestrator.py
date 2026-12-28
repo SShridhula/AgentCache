@@ -1,4 +1,5 @@
 
+import time
 from typing import Any, TypedDict
 from langgraph.graph import StateGraph, START, END
 
@@ -41,7 +42,16 @@ class AgentOrchestrator:
         self.reasoning_agent = reasoning_agent
         self.critic_agent = critic_agent
 
+        # Seconds spent in each agent during the current run()
+        self._timings = {}
+
         self.graph = self.build_graph()
+
+    def _add_time(self, stage, start):
+        # Retries call reason/verify again, so add instead of overwrite
+        self._timings[stage] = (
+            self._timings.get(stage, 0.0) + time.perf_counter() - start
+        )
 
     # ----------------------------------
     # NODE 1: RETRIEVAL AGENT
@@ -50,11 +60,13 @@ class AgentOrchestrator:
     def retrieve(self, state: AgentState):
 
         print("\n[1/4] Retrieval Agent running...")
+        start = time.perf_counter()
 
         frames = self.retrieval_agent.run(
             state["question"]
         )
 
+        self._add_time("retrieval", start)
         print(f"Retrieved {len(frames)} frames.")
 
         return {
@@ -68,6 +80,7 @@ class AgentOrchestrator:
     def describe(self, state: AgentState):
 
         print("\n[2/4] Vision Agent running...")
+        start = time.perf_counter()
 
         observations = self.vision_agent.run(
             retrieved_frames=state["retrieved_frames"],
@@ -78,6 +91,7 @@ class AgentOrchestrator:
             # Identify the correct video's cache
             cache_key=state.get("cache_key")
         )
+        self._add_time("vision", start)
 
         return {
             "observations": observations
@@ -90,6 +104,7 @@ class AgentOrchestrator:
     def reason(self, state: AgentState):
 
         print("\n[3/4] Reasoning Agent running...")
+        start = time.perf_counter()
 
         result = self.reasoning_agent.run(
             question=state["question"],
@@ -97,6 +112,7 @@ class AgentOrchestrator:
             feedback=state.get("feedback"),
             previous_answer=state.get("reasoning_result", {}).get("answer")
         )
+        self._add_time("reasoning", start)
 
         return {
             "reasoning_result": result
@@ -109,11 +125,13 @@ class AgentOrchestrator:
     def verify(self, state: AgentState):
 
         print("\n[4/4] Critic Agent running...")
+        start = time.perf_counter()
 
         # reasoning_result already carries the answer and observations
         result = self.critic_agent.run(
             state["reasoning_result"]
         )
+        self._add_time("critic", start)
 
         updates = {
             "critic_result": result
@@ -211,6 +229,13 @@ class AgentOrchestrator:
         vlm_cache_key=None
     ):
 
+        self._timings = {
+            "retrieval": 0.0,
+            "vision": 0.0,
+            "reasoning": 0.0,
+            "critic": 0.0,
+        }
+
         initial_state = {
             "question": question,
             "retry_count": 0,
@@ -236,7 +261,8 @@ class AgentOrchestrator:
                 "unsupported_timestamps": [],
                 "timeline": [],
                 "supporting_frames": [],
-                "retry_count": 0
+                "retry_count": 0,
+                "timings": dict(self._timings)
             }
 
         # Combine reasoning and critic outputs
@@ -249,7 +275,8 @@ class AgentOrchestrator:
             "retry_count": min(
                 result.get("retry_count", 0),
                 MAX_RETRIES
-            )
+            ),
+            "timings": dict(self._timings)
         }
 
         return final_result

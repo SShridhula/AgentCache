@@ -98,6 +98,13 @@ class VLMCache:
             "description": description,
         }
 
+    def clear(self, cache_key: str) -> None:
+        """Delete one video's cached descriptions from memory and disk."""
+        self._memory.pop(cache_key, None)
+        json_path = self.cache_dir / f"{cache_key}.json"
+        if json_path.exists():
+            json_path.unlink()
+
     def save(self, cache_key: str) -> None:
         if not self.enabled or cache_key not in self._memory:
             return
