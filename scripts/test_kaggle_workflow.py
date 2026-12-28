@@ -9,17 +9,18 @@ import numpy as np
 import yaml
 from datasets import Video, load_dataset
 
-from src.agents import CriticAgent, ReasoningAgent, RetrievalAgent, VisionAgent
+from src.agents import (
+    AgentOrchestrator,
+    CriticAgent,
+    ReasoningAgent,
+    RetrievalAgent,
+    VisionAgent,
+)
 from src.cache.embedding_cache import EmbeddingCache
 from src.metrics.gpu_profiler import GPUProfiler
 from src.preprocessing.embedder import CLIPEmbedder
 from src.preprocessing.vector_store import FaissVectorStore, FrameMetadata
 from src.preprocessing.video_loader import extract_frames
-
-try:
-    from src.agents.orchestrator import LangGraphOrchestrator as OrchestratorCls
-except ImportError:
-    from src.agents.orchestrator import AgentOrchestrator as OrchestratorCls
 
 LETTERS = ["A", "B", "C", "D", "E"]
 
@@ -144,7 +145,7 @@ def main():
 
         # 2. Run Multi-Agent Orchestrator
         ret_agent = RetrievalAgent(embedder, store, frames, top_k=cfg["retrieval"]["top_k"])
-        orchestrator = OrchestratorCls(ret_agent, vision_agent, reasoning_agent, critic_agent)
+        orchestrator = AgentOrchestrator(ret_agent, vision_agent, reasoning_agent, critic_agent)
         res = orchestrator.run(format_mc_prompt(item))
 
         dt = time.perf_counter() - t0

@@ -1,5 +1,5 @@
 
-from typing import TypedDict
+from typing import Any, TypedDict
 from langgraph.graph import StateGraph, START, END
 
 
@@ -10,6 +10,9 @@ class AgentState(TypedDict, total=False):
 
     # User input
     question: str
+
+    # VLM caching context (LangGraph drops keys not declared here)
+    vlm_cache: Any
     cache_key: str
 
     # Agent outputs
@@ -46,9 +49,13 @@ class AgentOrchestrator:
 
     def retrieve(self, state: AgentState):
 
+        print("\n[1/4] Retrieval Agent running...")
+
         frames = self.retrieval_agent.run(
             state["question"]
         )
+
+        print(f"Retrieved {len(frames)} frames.")
 
         return {
             "retrieved_frames": frames
@@ -59,6 +66,8 @@ class AgentOrchestrator:
     # ----------------------------------
 
     def describe(self, state: AgentState):
+
+        print("\n[2/4] Vision Agent running...")
 
         observations = self.vision_agent.run(
             retrieved_frames=state["retrieved_frames"],
@@ -80,11 +89,13 @@ class AgentOrchestrator:
 
     def reason(self, state: AgentState):
 
+        print("\n[3/4] Reasoning Agent running...")
+
         result = self.reasoning_agent.run(
             question=state["question"],
             observations=state["observations"],
             feedback=state.get("feedback"),
-            previous_answer=state.get("reasoning_result")
+            previous_answer=state.get("reasoning_result", {}).get("answer")
         )
 
         return {
@@ -97,10 +108,11 @@ class AgentOrchestrator:
 
     def verify(self, state: AgentState):
 
+        print("\n[4/4] Critic Agent running...")
+
+        # reasoning_result already carries the answer and observations
         result = self.critic_agent.run(
-            state["question"],
-            state["reasoning_result"],
-            state["observations"]
+            state["reasoning_result"]
         )
 
         updates = {
@@ -223,14 +235,21 @@ class AgentOrchestrator:
                 "evidence_coverage": 0,
                 "unsupported_timestamps": [],
                 "timeline": [],
-                "supporting_frames": []
+                "supporting_frames": [],
+                "retry_count": 0
             }
 
         # Combine reasoning and critic outputs
         final_result = {
-            **result["reasoning_result"],
+            "question": question,
             **result["critic_result"],
-            "supporting_frames": result["retrieved_frames"]
+            "timeline": result["observations"],
+
+            # The state counts failed checks; the last one is not retried
+            "retry_count": min(
+                result.get("retry_count", 0),
+                MAX_RETRIES
+            )
         }
 
         return final_result
