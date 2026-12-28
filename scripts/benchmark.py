@@ -5,7 +5,8 @@
 3. repeat:       exact same question as the cold run
 
 Models are loaded once before timing, so model load is reported on its own
-line and is not counted in any run.
+line and is not counted in any run. Pass --no-prefix-cache to measure without
+Qwen's prefix KV cache; the CLIP and VLM caches stay on.
 """
 
 import argparse
@@ -41,11 +42,14 @@ def clear_video_caches(video_path, config, vision_agent):
     vlm_cache.clear(key)
 
 
-def benchmark(video_path, question, followup, config_path, output=None):
+def benchmark(
+    video_path, question, followup, config_path, output=None, prefix_cache=True
+):
     config = load_config(config_path)
     models, load_time = get_models(config)
 
     clear_video_caches(video_path, config, models.vision_agent)
+    models.reasoning_agent.prefix_cache.clear()
 
     runs = {}
     for name, q in [
@@ -55,7 +59,8 @@ def benchmark(video_path, question, followup, config_path, output=None):
     ]:
         print(f"\n--- {name} run ---")
         result = run_pipeline(
-            video_path, q, config_path, models=models, verbose=False
+            video_path, q, config_path, models=models, verbose=False,
+            prefix_cache=prefix_cache,
         )
         runs[name] = {
             "question": q,
@@ -64,6 +69,7 @@ def benchmark(video_path, question, followup, config_path, output=None):
             "embedding_cache_hit": result["embedding_cache_hit"],
             "vlm_cache_hits": result["vlm_cache_hits"],
             "vlm_cache_misses": result["vlm_cache_misses"],
+            "llm_stats": {k: round(v, 3) for k, v in result["llm_stats"].items()},
             "timings": {k: round(v, 3) for k, v in result["timings"].items()},
         }
 
@@ -77,6 +83,18 @@ def benchmark(video_path, question, followup, config_path, output=None):
             f"{stage:14s}"
             + "".join(f"{r['timings'].get(stage, 0.0):16.2f}" for r in runs.values())
         )
+    for label, key in [("  qwen read", "prefill_sec"), ("  qwen write", "decode_sec")]:
+        print(
+            f"{label:14s}"
+            + "".join(f"{r['llm_stats'][key]:16.2f}" for r in runs.values())
+        )
+    print(
+        f"{'tokens reused':14s}"
+        + "".join(
+            f"{str(r['llm_stats']['reused_tokens']) + '/' + str(r['llm_stats']['prompt_tokens']):>16s}"
+            for r in runs.values()
+        )
+    )
     print(f"{'retries':14s}" + "".join(f"{r['retries']:16d}" for r in runs.values()))
     print(
         f"{'vlm hits/miss':14s}"
@@ -96,7 +114,14 @@ def benchmark(video_path, question, followup, config_path, output=None):
         out_path = Path(output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
-            json.dumps({"model_load_sec": round(load_time, 3), "runs": runs}, indent=2),
+            json.dumps(
+                {
+                    "model_load_sec": round(load_time, 3),
+                    "prefix_cache": prefix_cache,
+                    "runs": runs,
+                },
+                indent=2,
+            ),
             encoding="utf-8",
         )
         print(f"\nSaved results to {out_path}")
@@ -116,6 +141,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--output", default="results/benchmark.json")
+    parser.add_argument("--no-prefix-cache", action="store_true")
 
     args = parser.parse_args()
 
@@ -125,4 +151,5 @@ if __name__ == "__main__":
         args.followup,
         args.config,
         args.output,
+        prefix_cache=not args.no_prefix_cache,
     )

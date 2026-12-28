@@ -34,13 +34,20 @@ class AgentOrchestrator:
         retrieval_agent,
         vision_agent,
         reasoning_agent,
-        critic_agent
+        critic_agent,
+        use_prefix_cache=True
     ):
 
         self.retrieval_agent = retrieval_agent
         self.vision_agent = vision_agent
         self.reasoning_agent = reasoning_agent
         self.critic_agent = critic_agent
+
+        # Reuse Qwen's KV cache between prompts that start the same way
+        self.use_prefix_cache = use_prefix_cache
+
+        # Qwen token counts and times, added up over retries
+        self._llm_stats = {}
 
         # Seconds spent in each agent during the current run()
         self._timings = {}
@@ -110,9 +117,13 @@ class AgentOrchestrator:
             question=state["question"],
             observations=state["observations"],
             feedback=state.get("feedback"),
-            previous_answer=state.get("reasoning_result", {}).get("answer")
+            previous_answer=state.get("reasoning_result", {}).get("answer"),
+            use_prefix_cache=self.use_prefix_cache
         )
         self._add_time("reasoning", start)
+
+        for name, value in result["llm_stats"].items():
+            self._llm_stats[name] = self._llm_stats.get(name, 0) + value
 
         return {
             "reasoning_result": result
@@ -229,6 +240,15 @@ class AgentOrchestrator:
         vlm_cache_key=None
     ):
 
+        self._llm_stats = {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "reused_tokens": 0,
+            "generated_tokens": 0,
+            "prefill_sec": 0.0,
+            "decode_sec": 0.0,
+        }
+
         self._timings = {
             "retrieval": 0.0,
             "vision": 0.0,
@@ -262,7 +282,8 @@ class AgentOrchestrator:
                 "timeline": [],
                 "supporting_frames": [],
                 "retry_count": 0,
-                "timings": dict(self._timings)
+                "timings": dict(self._timings),
+                "llm_stats": dict(self._llm_stats)
             }
 
         # Combine reasoning and critic outputs
@@ -276,7 +297,8 @@ class AgentOrchestrator:
                 result.get("retry_count", 0),
                 MAX_RETRIES
             ),
-            "timings": dict(self._timings)
+            "timings": dict(self._timings),
+            "llm_stats": dict(self._llm_stats)
         }
 
         return final_result

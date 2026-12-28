@@ -5,7 +5,7 @@ import gradio as gr
 
 from src.agents import AgentOrchestrator, RetrievalAgent
 from src.models import get_models, load_config
-from src.pipeline import make_vlm_cache, prepare_video
+from src.pipeline import make_vlm_cache, prefix_cache_enabled, prepare_video
 
 
 CONFIG = load_config("configs/default.yaml")
@@ -35,7 +35,7 @@ def run_demo_query(video_input, question: str, use_cache: bool, top_k: int):
     )
     cache_status = "HIT (reused saved FAISS)" if embedding_hit else "MISS (computed CLIP + FAISS)"
 
-    # 2. VLM description cache (the checkbox turns both caches on or off)
+    # 2. VLM description cache (the checkbox turns all caches on or off)
     t0 = time.perf_counter()
     vlm_cache, vlm_cache_key = make_vlm_cache(
         video_path, CONFIG, models.vision_agent, use_cache=use_cache
@@ -54,6 +54,7 @@ def run_demo_query(video_input, question: str, use_cache: bool, top_k: int):
         vision_agent=models.vision_agent,
         reasoning_agent=models.reasoning_agent,
         critic_agent=models.critic_agent,
+        use_prefix_cache=prefix_cache_enabled(CONFIG, use_cache),
     )
     result = orchestrator.run(
         question, vlm_cache=vlm_cache, vlm_cache_key=vlm_cache_key
@@ -86,6 +87,7 @@ def run_demo_query(video_input, question: str, use_cache: bool, top_k: int):
     ]
 
     vlm_hits, vlm_misses = vlm_cache.stats.hits, vlm_cache.stats.misses
+    llm = result["llm_stats"]
     telemetry_md = (
         f"| Pipeline Stage | Latency (s) |\n"
         f"| :--- | :--- |\n"
@@ -96,6 +98,8 @@ def run_demo_query(video_input, question: str, use_cache: bool, top_k: int):
         f"| Retrieval Agent (FAISS) | `{timings['retrieval']:.3f}s` |\n"
         f"| Vision Agent (SmolVLM, {vlm_hits} cached / {vlm_misses} new) | `{timings['vision']:.3f}s` |\n"
         f"| Reasoning Agent (Qwen2.5, {result['retry_count'] + 1} call(s)) | `{timings['reasoning']:.3f}s` |\n"
+        f"| ↳ Reading prompts ({llm['reused_tokens']} of {llm['prompt_tokens']} tokens reused) | `{llm['prefill_sec']:.3f}s` |\n"
+        f"| ↳ Writing answers ({llm['generated_tokens']} tokens) | `{llm['decode_sec']:.3f}s` |\n"
         f"| Critic Agent | `{timings['critic']:.3f}s` |\n"
         f"| **Total End-to-End** | **`{t_total:.3f}s`** |"
     )
@@ -116,7 +120,7 @@ with gr.Blocks(title="AgentCache Demo") as demo:
                 lines=2,
             )
             with gr.Row():
-                cache_toggle = gr.Checkbox(label="Enable Caches (CLIP + VLM)", value=True)
+                cache_toggle = gr.Checkbox(label="Enable Caches (CLIP + VLM + Prefix KV)", value=True)
                 topk_slider = gr.Slider(minimum=1, maximum=10, value=5, step=1, label="Top-K Frames")
             submit_btn = gr.Button("Run Agents", variant="primary")
 

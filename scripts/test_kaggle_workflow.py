@@ -12,7 +12,7 @@ from datasets import Video, load_dataset
 from src.agents import AgentOrchestrator, RetrievalAgent
 from src.metrics.gpu_profiler import GPUProfiler
 from src.models import get_models
-from src.pipeline import make_vlm_cache, prepare_video
+from src.pipeline import make_vlm_cache, prefix_cache_enabled, prepare_video
 
 LETTERS = ["A", "B", "C", "D", "E"]
 
@@ -104,6 +104,7 @@ def main():
     verified_count = 0
     retries_total = 0
     stage_totals = defaultdict(float)
+    llm_totals = defaultdict(float)
 
     t_all = time.perf_counter()
 
@@ -125,7 +126,8 @@ def main():
         # 3. Run Multi-Agent Orchestrator
         ret_agent = RetrievalAgent(models.embedder, store, frames, top_k=cfg["retrieval"]["top_k"])
         orchestrator = AgentOrchestrator(
-            ret_agent, models.vision_agent, models.reasoning_agent, models.critic_agent
+            ret_agent, models.vision_agent, models.reasoning_agent, models.critic_agent,
+            use_prefix_cache=prefix_cache_enabled(cfg),
         )
         res = orchestrator.run(format_mc_prompt(item), vlm_cache=vlm_cache, vlm_cache_key=vlm_key)
         timings.update(res.get("timings", {}))
@@ -136,6 +138,8 @@ def main():
         timings["total"] = dt
         for stage, seconds in timings.items():
             stage_totals[stage] += seconds
+        for name, value in res["llm_stats"].items():
+            llm_totals[name] += value
         latencies.append(dt)
         (warm_latencies if is_clip_hit else cold_latencies).append(dt)
 
@@ -167,6 +171,7 @@ def main():
             "clip_cache_hit": is_clip_hit,
             "vlm_cache_hits": vlm_hits,
             "vlm_cache_misses": vlm_misses,
+            "llm_stats": {k: round(v, 3) for k, v in res["llm_stats"].items()},
             "latency_sec": round(dt, 3),
             "timings": {k: round(v, 3) for k, v in timings.items()},
         })
@@ -191,6 +196,11 @@ def main():
         "vlm_cache_hits": vlm_cache.stats.hits if vlm_cache else 0,
         "vlm_cache_misses": vlm_cache.stats.misses if vlm_cache else 0,
         "vlm_cache_hit_rate": round(vlm_cache.stats.hit_rate, 3) if vlm_cache else 0.0,
+        "prefix_tokens_reused_rate": round(
+            llm_totals["reused_tokens"] / max(llm_totals["prompt_tokens"], 1), 3
+        ),
+        "avg_prefill_sec": round(llm_totals["prefill_sec"] / n, 3),
+        "avg_decode_sec": round(llm_totals["decode_sec"] / n, 3),
         "avg_stage_sec": {k: round(v / n, 3) for k, v in stage_totals.items()},
         **gpu_stats,
         "outputs": logs,

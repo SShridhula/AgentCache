@@ -14,3 +14,4 @@ retrieval:
 cache:
   enabled: true
   cache_dir: "./cache"
+  prefix_cache: true       # Reuse Qwen KV states between prompts (memory only)

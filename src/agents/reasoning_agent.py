@@ -1,6 +1,31 @@
+import inspect
+import time
 
 import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    StoppingCriteria,
+    StoppingCriteriaList,
+)
+
+from src.cache.prefix_cache import PrefixKVCache
+
+
+class _FirstTokenTimer(StoppingCriteria):
+    """Never stops generation; only records when the first token is ready."""
+
+    def __init__(self):
+        self.first_token_at = None
+
+    def __call__(self, input_ids, scores, **kwargs):
+        if self.first_token_at is None:
+            if input_ids.device.type == "cuda":
+                torch.cuda.synchronize()
+            self.first_token_at = time.perf_counter()
+        return torch.zeros(
+            input_ids.shape[0], dtype=torch.bool, device=input_ids.device
+        )
 
 
 class ReasoningAgent:
@@ -8,7 +33,9 @@ class ReasoningAgent:
     def __init__(
         self,
         model_name="Qwen/Qwen2.5-1.5B-Instruct",
-        device=None
+        device=None,
+        model=None,
+        tokenizer=None
     ):
         self.device = device or (
             "cuda" if torch.cuda.is_available() else "cpu"
@@ -19,16 +46,23 @@ class ReasoningAgent:
             else torch.float32
         )
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.tokenizer = tokenizer or AutoTokenizer.from_pretrained(model_name)
 
-        self.model = AutoModelForCausalLM.from_pretrained(
+        self.model = model or AutoModelForCausalLM.from_pretrained(
             model_name,
             torch_dtype=dtype
         ).to(self.device)
 
         self.model.eval()
 
-    def run(
+        # KV states of the last prompt, reused when the next one starts the same
+        self.prefix_cache = PrefixKVCache()
+
+        # transformers renamed this argument from past_key_values to cache
+        forward_args = inspect.signature(self.model.forward).parameters
+        self._cache_arg = "cache" if "cache" in forward_args else "past_key_values"
+
+    def build_prompt(
         self,
         question,
         observations,
@@ -36,11 +70,16 @@ class ReasoningAgent:
         previous_answer=None
     ):
 
+        # Text that repeats between calls goes first so its KV states can be
+        # reused: system prompt, captions, question, then retry feedback.
+        # Time order gives the same frames the same text whatever their ranking.
+        ordered = sorted(observations, key=lambda item: item["timestamp_sec"])
+
         evidence = "\n".join(
             [
                 f"Timestamp: {item['timestamp_sec']} seconds. "
                 f"Observation: {item['description']}"
-                for item in observations
+                for item in ordered
             ]
         )
 
@@ -60,8 +99,8 @@ class ReasoningAgent:
             {
                 "role": "user",
                 "content": (
-                    f"Question: {question}\n\n"
                     f"Video observations:\n{evidence}\n\n"
+                    f"Question: {question}\n\n"
                     + (
                         f"Your previous answer was:\n{previous_answer}\n\n"
                         if previous_answer else ""
@@ -75,10 +114,23 @@ class ReasoningAgent:
             }
         ]
 
-        prompt = self.tokenizer.apply_chat_template(
+        return self.tokenizer.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=True
+        )
+
+    def run(
+        self,
+        question,
+        observations,
+        feedback=None,
+        previous_answer=None,
+        use_prefix_cache=True
+    ):
+
+        prompt = self.build_prompt(
+            question, observations, feedback, previous_answer
         )
 
         inputs = self.tokenizer(
@@ -86,17 +138,33 @@ class ReasoningAgent:
             return_tensors="pt"
         ).to(self.device)
 
+        prompt_ids = inputs["input_ids"][0].tolist()
+        reused_tokens = 0
+        cache_kwargs = {}
+
+        if use_prefix_cache:
+            kv_states, reused_tokens = self.prefix_cache.take(prompt_ids)
+            cache_kwargs[self._cache_arg] = kv_states
+
+        timer = _FirstTokenTimer()
+        start = time.perf_counter()
+
         with torch.inference_mode():
 
             output = self.model.generate(
                 **inputs,
+                **cache_kwargs,
                 max_new_tokens=250,
-                do_sample=False
+                do_sample=False,
+                stopping_criteria=StoppingCriteriaList([timer])
             )
 
-        generated_tokens = output[
-            :, inputs["input_ids"].shape[1]:
-        ]
+        end = time.perf_counter()
+
+        if use_prefix_cache:
+            self.prefix_cache.store(prompt_ids, kv_states)
+
+        generated_tokens = output[:, len(prompt_ids):]
 
         answer = self.tokenizer.decode(
             generated_tokens[0],
@@ -106,5 +174,13 @@ class ReasoningAgent:
         return {
             "question": question,
             "answer": answer,
-            "observations": observations
+            "observations": observations,
+            "llm_stats": {
+                "calls": 1,
+                "prompt_tokens": len(prompt_ids),
+                "reused_tokens": reused_tokens,
+                "generated_tokens": int(generated_tokens.shape[1]),
+                "prefill_sec": timer.first_token_at - start,
+                "decode_sec": end - timer.first_token_at,
+            }
         }

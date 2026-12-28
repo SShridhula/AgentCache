@@ -99,6 +99,16 @@ def make_vlm_cache(video_path, config, vision_agent, use_cache=True, vlm_cache=N
     return vlm_cache, cache_key
 
 
+def prefix_cache_enabled(config, use_cache=True):
+    """Whether Qwen should reuse KV states between prompts."""
+    cache_config = config["cache"]
+    return (
+        use_cache
+        and cache_config["enabled"]
+        and cache_config.get("prefix_cache", True)
+    )
+
+
 def run_pipeline(
     video_path,
     question,
@@ -106,6 +116,7 @@ def run_pipeline(
     models=None,
     use_cache=True,
     verbose=True,
+    prefix_cache=True,
 ):
     """Answer one question about one video.
 
@@ -145,7 +156,10 @@ def run_pipeline(
         retrieval_agent=retrieval_agent,
         vision_agent=models.vision_agent,
         reasoning_agent=models.reasoning_agent,
-        critic_agent=models.critic_agent
+        critic_agent=models.critic_agent,
+        use_prefix_cache=(
+            prefix_cache and prefix_cache_enabled(config, use_cache)
+        )
     )
     result = orchestrator.run(
         question,
@@ -190,6 +204,13 @@ def print_result(result):
         f"\nEmbedding Cache: {'HIT' if result['embedding_cache_hit'] else 'MISS'}"
         f" | VLM Cache -> Hits: {result['vlm_cache_hits']} | "
         f"Misses: {result['vlm_cache_misses']} ({hit_rate:.0%})"
+    )
+
+    llm = result["llm_stats"]
+    print(
+        f"Prefix KV Cache -> Reused {llm['reused_tokens']} of "
+        f"{llm['prompt_tokens']} prompt tokens in {llm['calls']} Qwen call(s) | "
+        f"Reading: {llm['prefill_sec']:.2f}s | Writing: {llm['decode_sec']:.2f}s"
     )
 
     print("\nStage timings (s):")
