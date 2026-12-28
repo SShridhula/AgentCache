@@ -62,6 +62,17 @@ class ReasoningAgent:
         forward_args = inspect.signature(self.model.forward).parameters
         self._cache_arg = "cache" if "cache" in forward_args else "past_key_values"
 
+    @staticmethod
+    def format_evidence(item):
+        # "seconds" is spelled out because the model copies the evidence's
+        # style, and the critic only checks times written as "N seconds"
+        if item.get("modality") == "audio":
+            return (
+                f"- {item['timestamp_sec']} to {item['end_sec']} seconds | "
+                f"HEAR: \"{item['description']}\""
+            )
+        return f"- {item['timestamp_sec']} seconds | SEE: {item['description']}"
+
     def build_prompt(
         self,
         question,
@@ -76,20 +87,19 @@ class ReasoningAgent:
         ordered = sorted(observations, key=lambda item: item["timestamp_sec"])
 
         evidence = "\n".join(
-            [
-                f"Timestamp: {item['timestamp_sec']} seconds. "
-                f"Observation: {item['description']}"
-                for item in ordered
-            ]
+            self.format_evidence(item) for item in ordered
         )
 
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "You are a video analysis reasoning agent. "
-                    "Answer questions using ONLY the provided visual observations. "
-                    "Connect events chronologically when relevant. "
+                    "You are a video and audio analysis reasoning agent. "
+                    "Answer questions using ONLY the provided evidence. "
+                    "SEE lines describe video frames. HEAR lines are speech "
+                    "transcribed word for word from the audio. "
+                    "Connect what was seen and heard at the same time when relevant, "
+                    "and connect events chronologically. "
                     "NEVER invent specific numbers or counts that are not stated "
                     "in the observations—if the observations only say 'many' "
                     "or 'a crowd', report that scale instead of guessing a small number. "
@@ -99,7 +109,7 @@ class ReasoningAgent:
             {
                 "role": "user",
                 "content": (
-                    f"Video observations:\n{evidence}\n\n"
+                    f"Evidence:\n{evidence}\n\n"
                     f"Question: {question}\n\n"
                     + (
                         f"Your previous answer was:\n{previous_answer}\n\n"

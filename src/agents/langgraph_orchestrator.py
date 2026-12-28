@@ -3,6 +3,8 @@ import time
 from typing import Any, TypedDict
 from langgraph.graph import StateGraph, START, END
 
+from .router_agent import RouterAgent
+
 
 MAX_RETRIES = 2
 
@@ -12,12 +14,18 @@ class AgentState(TypedDict, total=False):
     # User input
     question: str
 
+    # Which evidence the file has
+    has_visual: bool
+    has_audio: bool
+
     # VLM caching context (LangGraph drops keys not declared here)
     vlm_cache: Any
     cache_key: str
 
     # Agent outputs
-    retrieved_frames: list
+    route: dict
+    visual_observations: list
+    audio_observations: list
     observations: list
     reasoning_result: dict
     critic_result: dict
@@ -28,6 +36,11 @@ class AgentState(TypedDict, total=False):
 
 
 class AgentOrchestrator:
+    """route -> see and/or hear (in parallel) -> merge -> reason -> verify.
+
+    retrieval_agent and vision_agent may be None for audio-only files, and
+    audio_agent is None for silent videos; the router only picks what exists.
+    """
 
     def __init__(
         self,
@@ -35,13 +48,17 @@ class AgentOrchestrator:
         vision_agent,
         reasoning_agent,
         critic_agent,
-        use_prefix_cache=True
+        use_prefix_cache=True,
+        audio_agent=None,
+        router_agent=None
     ):
 
         self.retrieval_agent = retrieval_agent
         self.vision_agent = vision_agent
         self.reasoning_agent = reasoning_agent
         self.critic_agent = critic_agent
+        self.audio_agent = audio_agent
+        self.router_agent = router_agent or RouterAgent()
 
         # Reuse Qwen's KV cache between prompts that start the same way
         self.use_prefix_cache = use_prefix_cache
@@ -61,36 +78,58 @@ class AgentOrchestrator:
         )
 
     # ----------------------------------
-    # NODE 1: RETRIEVAL AGENT
+    # NODE 1: ROUTER
     # ----------------------------------
 
-    def retrieve(self, state: AgentState):
+    def route(self, state: AgentState):
 
-        print("\n[1/4] Retrieval Agent running...")
         start = time.perf_counter()
-
-        frames = self.retrieval_agent.run(
-            state["question"]
+        route = self.router_agent.run(
+            state["question"],
+            has_visual=state.get("has_visual", False),
+            has_audio=state.get("has_audio", False),
         )
+        self._add_time("routing", start)
 
+        used = [
+            name for name, on in
+            [("visual", route["use_visual"]), ("audio", route["use_audio"])]
+            if on
+        ]
+        print(f"\n[Router] Using {' + '.join(used) or 'nothing'} ({route['reason']})")
+
+        return {"route": route}
+
+    def pick_branches(self, state: AgentState):
+
+        branches = []
+        if state["route"]["use_visual"]:
+            branches.append("see")
+        if state["route"]["use_audio"]:
+            branches.append("hear")
+
+        # Nothing to search: merge finds no evidence and ends the run
+        return branches or ["merge"]
+
+    # ----------------------------------
+    # NODE 2a: SEE (Retrieval + Vision Agents)
+    # ----------------------------------
+
+    def see(self, state: AgentState):
+
+        print("\n[Visual] Retrieval Agent running...")
+        start = time.perf_counter()
+        frames = self.retrieval_agent.run(state["question"])
         self._add_time("retrieval", start)
         print(f"Retrieved {len(frames)} frames.")
 
-        return {
-            "retrieved_frames": frames
-        }
+        if not frames:
+            return {"visual_observations": []}
 
-    # ----------------------------------
-    # NODE 2: VISION AGENT
-    # ----------------------------------
-
-    def describe(self, state: AgentState):
-
-        print("\n[2/4] Vision Agent running...")
+        print("\n[Visual] Vision Agent running...")
         start = time.perf_counter()
-
         observations = self.vision_agent.run(
-            retrieved_frames=state["retrieved_frames"],
+            retrieved_frames=frames,
 
             # Pass VLM cache into Vision Agent
             vlm_cache=state.get("vlm_cache"),
@@ -101,16 +140,53 @@ class AgentOrchestrator:
         self._add_time("vision", start)
 
         return {
-            "observations": observations
+            "visual_observations": [
+                {**item, "modality": "visual"} for item in observations
+            ]
         }
 
     # ----------------------------------
-    # NODE 3: REASONING AGENT
+    # NODE 2b: HEAR (Audio Retrieval Agent)
+    # ----------------------------------
+
+    def hear(self, state: AgentState):
+
+        print("\n[Audio] Transcript search running...")
+        start = time.perf_counter()
+        observations = self.audio_agent.run(state["question"])
+        self._add_time("audio_retrieval", start)
+        print(f"Retrieved {len(observations)} transcript chunks.")
+
+        return {"audio_observations": observations}
+
+    # ----------------------------------
+    # NODE 3: MERGE INTO ONE TIMELINE
+    # ----------------------------------
+
+    def merge(self, state: AgentState):
+
+        observations = sorted(
+            state.get("visual_observations", [])
+            + state.get("audio_observations", []),
+            key=lambda item: item["timestamp_sec"]
+        )
+
+        return {"observations": observations}
+
+    def check_evidence(self, state: AgentState):
+
+        if not state.get("observations"):
+            return "no_evidence"
+
+        return "continue"
+
+    # ----------------------------------
+    # NODE 4: REASONING AGENT
     # ----------------------------------
 
     def reason(self, state: AgentState):
 
-        print("\n[3/4] Reasoning Agent running...")
+        print("\n[Reasoning] Reasoning Agent running...")
         start = time.perf_counter()
 
         result = self.reasoning_agent.run(
@@ -130,12 +206,12 @@ class AgentOrchestrator:
         }
 
     # ----------------------------------
-    # NODE 4: CRITIC AGENT
+    # NODE 5: CRITIC AGENT
     # ----------------------------------
 
     def verify(self, state: AgentState):
 
-        print("\n[4/4] Critic Agent running...")
+        print("\n[Critic] Critic Agent running...")
         start = time.perf_counter()
 
         # reasoning_result already carries the answer and observations
@@ -153,7 +229,7 @@ class AgentOrchestrator:
             feedback = result.get(
                 "feedback",
                 "The answer is not sufficiently supported by "
-                "the visual evidence. Reconsider the observations "
+                "the evidence. Reconsider the observations "
                 "and revise the answer."
             )
 
@@ -164,17 +240,6 @@ class AgentOrchestrator:
             )
 
         return updates
-
-    # ----------------------------------
-    # CONDITIONAL ROUTING: RETRIEVAL
-    # ----------------------------------
-
-    def check_retrieval(self, state: AgentState):
-
-        if not state.get("retrieved_frames"):
-            return "no_frames"
-
-        return "continue"
 
     # ----------------------------------
     # CONDITIONAL ROUTING: CRITIC
@@ -198,23 +263,35 @@ class AgentOrchestrator:
 
         builder = StateGraph(AgentState)
 
-        builder.add_node("retrieve", self.retrieve)
-        builder.add_node("describe", self.describe)
+        builder.add_node("route", self.route)
+        builder.add_node("see", self.see)
+        builder.add_node("hear", self.hear)
+        builder.add_node("merge", self.merge)
         builder.add_node("reason", self.reason)
         builder.add_node("verify", self.verify)
 
-        builder.add_edge(START, "retrieve")
+        builder.add_edge(START, "route")
+
+        # Returning ["see", "hear"] runs both branches in the same step
+        builder.add_conditional_edges(
+            "route",
+            self.pick_branches,
+            ["see", "hear", "merge"]
+        )
+
+        # merge runs once, after every branch that was started has finished
+        builder.add_edge("see", "merge")
+        builder.add_edge("hear", "merge")
 
         builder.add_conditional_edges(
-            "retrieve",
-            self.check_retrieval,
+            "merge",
+            self.check_evidence,
             {
-                "continue": "describe",
-                "no_frames": END
+                "continue": "reason",
+                "no_evidence": END
             }
         )
 
-        builder.add_edge("describe", "reason")
         builder.add_edge("reason", "verify")
 
         builder.add_conditional_edges(
@@ -250,8 +327,10 @@ class AgentOrchestrator:
         }
 
         self._timings = {
+            "routing": 0.0,
             "retrieval": 0.0,
             "vision": 0.0,
+            "audio_retrieval": 0.0,
             "reasoning": 0.0,
             "critic": 0.0,
         }
@@ -259,6 +338,11 @@ class AgentOrchestrator:
         initial_state = {
             "question": question,
             "retry_count": 0,
+            "has_visual": (
+                self.retrieval_agent is not None
+                and self.vision_agent is not None
+            ),
+            "has_audio": self.audio_agent is not None,
 
             # VLM caching context
             "vlm_cache": vlm_cache,
@@ -271,17 +355,18 @@ class AgentOrchestrator:
         )
 
         # Handle empty retrieval
-        if not result.get("retrieved_frames"):
+        if not result.get("observations"):
 
             return {
                 "question": question,
-                "answer": "No relevant frames found.",
+                "answer": "No relevant evidence found.",
                 "verified": False,
                 "evidence_coverage": 0,
                 "unsupported_timestamps": [],
                 "timeline": [],
                 "supporting_frames": [],
                 "retry_count": 0,
+                "route": result.get("route"),
                 "timings": dict(self._timings),
                 "llm_stats": dict(self._llm_stats)
             }
@@ -291,6 +376,7 @@ class AgentOrchestrator:
             "question": question,
             **result["critic_result"],
             "timeline": result["observations"],
+            "route": result["route"],
 
             # The state counts failed checks; the last one is not retried
             "retry_count": min(

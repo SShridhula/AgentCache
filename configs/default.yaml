@@ -11,6 +11,19 @@ clip:
 retrieval:
   top_k: 5
 
+audio:
+  enabled: true            # false = always answer from the frames only
+  whisper_model: "base"    # tiny / base / small / medium: bigger is slower but more accurate
+  device: "auto"           # "auto", "cpu", or "cuda" (Whisper has no Apple GPU backend)
+  compute_type: "auto"     # auto = int8 on CPU, float16 on CUDA
+  beam_size: 1             # 1 = greedy decoding (fastest); Whisper's default is 5
+  vad_filter: true         # Skip silence before Whisper sees it
+  language: null           # null = detect automatically, or e.g. "en"
+  chunk_max_sec: 10.0      # Join transcript segments into chunks of up to this length
+  chunk_overlap_segments: 1
+  text_model: "BAAI/bge-small-en-v1.5"
+  top_k: 3                 # Transcript chunks given to the reasoning agent
+
 cache:
   enabled: true
   cache_dir: "./cache"

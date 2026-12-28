@@ -47,13 +47,21 @@ class CriticAgent:
             answer.lower()
         )
 
+        # A frame is one moment; a speech chunk covers a range of time, and
+        # its boundaries are fuzzy, so allow half a second either side
+        def is_supported(t):
+            for item in observations:
+                if item.get("modality") == "audio":
+                    if item["timestamp_sec"] - 0.5 <= t <= item["end_sec"] + 0.5:
+                        return True
+                elif abs(t - item["timestamp_sec"]) < 0.1:
+                    return True
+            return False
+
         unsupported_timestamps = [
             float(t)
             for t in mentioned_times
-            if not any(
-                abs(float(t) - timestamp) < 0.1
-                for timestamp in timestamps
-            )
+            if not is_supported(float(t))
         ]
 
         # Initial heuristic verification.
@@ -72,19 +80,19 @@ class CriticAgent:
             if coverage < 0.25:
                 issues.append(
                     "The answer contains claims with insufficient "
-                    "word overlap with the visual observations. "
-                    "Use details directly supported by the observations."
+                    "word overlap with the evidence. "
+                    "Use details directly supported by the evidence."
                 )
 
             if unsupported_timestamps:
                 issues.append(
                     "The answer includes timestamps that do not match "
-                    "the available observations. Correct or remove them."
+                    "the available evidence. Correct or remove them."
                 )
 
             if not observations:
                 issues.append(
-                    "No visual observations are available. "
+                    "No evidence is available. "
                     "Do not make unsupported claims."
                 )
 

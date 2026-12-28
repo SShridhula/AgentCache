@@ -1,4 +1,4 @@
-"""Time the pipeline in three situations on one video.
+"""Time the pipeline in three situations on one video or audio file.
 
 1. cold:         no caches for this video (first question ever)
 2. new_question: caches exist, different question (realistic follow-up)
@@ -6,7 +6,7 @@
 
 Models are loaded once before timing, so model load is reported on its own
 line and is not counted in any run. Pass --no-prefix-cache to measure without
-Qwen's prefix KV cache; the CLIP and VLM caches stay on.
+Qwen's prefix KV cache; the CLIP, VLM and transcript caches stay on.
 """
 
 import argparse
@@ -17,16 +17,18 @@ from pathlib import Path
 from src.cache.embedding_cache import EmbeddingCache
 from src.models import get_models, load_config
 from src.pipeline import make_vlm_cache, run_pipeline
+from src.preprocessing.video_loader import compute_video_hash
 
 
 STAGES = [
-    "frame_extract", "clip", "cache_setup",
-    "retrieval", "vision", "reasoning", "critic", "total",
+    "frame_extract", "clip", "cache_setup", "transcribe", "audio_embed",
+    "routing", "retrieval", "vision", "audio_retrieval",
+    "reasoning", "critic", "total",
 ]
 
 
 def clear_video_caches(video_path, config, vision_agent):
-    """Delete this video's embedding cache and VLM description cache."""
+    """Delete this file's CLIP, VLM description and transcript caches."""
     emb_cache = EmbeddingCache(config["cache"]["cache_dir"])
     emb_path = emb_cache.get_cache_path(
         video_path=video_path,
@@ -40,6 +42,10 @@ def clear_video_caches(video_path, config, vision_agent):
 
     vlm_cache, key = make_vlm_cache(video_path, config, vision_agent)
     vlm_cache.clear(key)
+
+    # Imported here so visual-only setups do not need the audio packages
+    from src.cache.transcript_cache import TranscriptCache
+    TranscriptCache(config["cache"]["cache_dir"]).clear(compute_video_hash(video_path))
 
 
 def benchmark(
@@ -69,6 +75,8 @@ def benchmark(
             "embedding_cache_hit": result["embedding_cache_hit"],
             "vlm_cache_hits": result["vlm_cache_hits"],
             "vlm_cache_misses": result["vlm_cache_misses"],
+            "transcript_cache_hit": (result["audio"] or {}).get("transcript_cache_hit"),
+            "route": result.get("route"),
             "llm_stats": {k: round(v, 3) for k, v in result["llm_stats"].items()},
             "timings": {k: round(v, 3) for k, v in result["timings"].items()},
         }
@@ -76,9 +84,12 @@ def benchmark(
     print("\n" + "=" * 62)
     print("BENCHMARK RESULTS (seconds)")
     print("=" * 62)
-    print(f"Model load (once per process): {load_time:.2f}s\n")
+    print(f"Model load (once per process): {load_time:.2f}s")
+    print("(Whisper's first load is inside the cold run's model_load)\n")
     print(f"{'stage':14s}" + "".join(f"{n:>16s}" for n in runs))
-    for stage in STAGES:
+    for stage in ["model_load"] + STAGES:
+        if not any(r["timings"].get(stage) for r in runs.values()):
+            continue  # stage did not run for this file (e.g. no audio)
         print(
             f"{stage:14s}"
             + "".join(f"{r['timings'].get(stage, 0.0):16.2f}" for r in runs.values())
@@ -92,6 +103,13 @@ def benchmark(
         f"{'tokens reused':14s}"
         + "".join(
             f"{str(r['llm_stats']['reused_tokens']) + '/' + str(r['llm_stats']['prompt_tokens']):>16s}"
+            for r in runs.values()
+        )
+    )
+    print(
+        f"{'route':14s}"
+        + "".join(
+            f"{'+'.join(k[4:] for k in ('use_visual', 'use_audio') if (r['route'] or {}).get(k)):>16s}"
             for r in runs.values()
         )
     )
@@ -132,7 +150,7 @@ def benchmark(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
-    parser.add_argument("--video", required=True)
+    parser.add_argument("--video", required=True, help="Video or audio file")
     parser.add_argument("--question", required=True)
     parser.add_argument(
         "--followup",

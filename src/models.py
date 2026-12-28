@@ -8,11 +8,16 @@ constructing them per call.
 from dataclasses import dataclass
 import json
 import time
+from typing import TYPE_CHECKING
 
 import yaml
 
 from .agents import CriticAgent, ReasoningAgent, VisionAgent
 from .preprocessing.embedder import CLIPEmbedder
+
+if TYPE_CHECKING:
+    from .preprocessing.text_embedder import TextEmbedder
+    from .preprocessing.transcriber import Transcriber
 
 
 @dataclass
@@ -63,4 +68,53 @@ def get_models(config: dict) -> tuple[Models, float]:
         load_time_sec=load_time,
     )
     _LOADED[key] = models
+    return models, load_time
+
+
+@dataclass
+class AudioModels:
+    transcriber: "Transcriber"
+    text_embedder: "TextEmbedder"
+    load_time_sec: float
+
+
+_LOADED_AUDIO: dict[str, AudioModels] = {}
+
+
+def get_audio_models(config: dict) -> tuple[AudioModels, float]:
+    """Return (Whisper + text embedder, seconds spent loading in this call).
+
+    Kept apart from get_models so silent videos never pay for loading Whisper.
+    """
+    # Imported here so the visual-only path does not need the audio packages
+    from .preprocessing.text_embedder import TextEmbedder
+    from .preprocessing.transcriber import Transcriber
+
+    audio = config["audio"]
+    key = json.dumps(audio, sort_keys=True)
+    if key in _LOADED_AUDIO:
+        return _LOADED_AUDIO[key], 0.0
+
+    print(f"Loading Whisper ({audio['whisper_model']}) and {audio['text_model']}...")
+    start = time.perf_counter()
+    transcriber = Transcriber(
+        model_size=audio["whisper_model"],
+        device=audio["device"],
+        compute_type=audio["compute_type"],
+        beam_size=audio["beam_size"],
+        vad_filter=audio["vad_filter"],
+        language=audio["language"],
+    )
+    text_embedder = TextEmbedder(
+        model_name=audio["text_model"], device=audio["device"]
+    )
+    load_time = time.perf_counter() - start
+    print(f"Audio models loaded in {load_time:.1f}s.")
+
+    models = AudioModels(
+        transcriber=transcriber,
+        text_embedder=text_embedder,
+        load_time_sec=load_time,
+    )
+    _LOADED_AUDIO[key] = models
     return models, load_time
