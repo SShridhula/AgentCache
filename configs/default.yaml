@@ -26,6 +26,7 @@ audio:
   chunk_overlap_segments: 1
   text_model: "BAAI/bge-small-en-v1.5"
   top_k: 3                 # Transcript chunks given to the reasoning agent
+  force_both: false        # true = skip the keyword router and always search frames + speech
 
 cache:
   enabled: true

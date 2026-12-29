@@ -36,6 +36,11 @@ VISUAL_WORDS = {
 
 class RouterAgent:
 
+    def __init__(self, force_both=False):
+        # For experiments: always search everything the file has, so results
+        # show what audio adds without the keyword rules deciding
+        self.force_both = force_both
+
     def run(self, question, has_visual, has_audio):
         """Return {"use_visual", "use_audio", "reason"}."""
         if not has_visual and not has_audio:
@@ -47,6 +52,10 @@ class RouterAgent:
         if not has_visual:
             return {"use_visual": False, "use_audio": True,
                     "reason": "audio-only file"}
+
+        if self.force_both:
+            return {"use_visual": True, "use_audio": True,
+                    "reason": "force_both is on, so search both"}
 
         words = set(re.findall(r"[a-z]+", question.lower()))
         audio_hits = sorted(words & AUDIO_WORDS)

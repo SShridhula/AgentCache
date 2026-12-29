@@ -14,6 +14,7 @@ class AgentState(TypedDict, total=False):
 
     # User input
     question: str
+    route_text: str   # what the router reads (the plain question by default)
 
     # Which evidence the file has
     has_visual: bool
@@ -86,7 +87,7 @@ class AgentOrchestrator:
 
         start = time.perf_counter()
         route = self.router_agent.run(
-            state["question"],
+            state.get("route_text") or state["question"],
             has_visual=state.get("has_visual", False),
             has_audio=state.get("has_audio", False),
         )
@@ -316,8 +317,11 @@ class AgentOrchestrator:
         self,
         question: str,
         vlm_cache=None,
-        vlm_cache_key=None
+        vlm_cache_key=None,
+        route_text=None
     ):
+        """route_text: what the router reads instead of the full prompt, e.g.
+        the bare question without answer options or "explain briefly"."""
 
         self._llm_stats = {
             "calls": 0,
@@ -339,6 +343,7 @@ class AgentOrchestrator:
 
         initial_state = {
             "question": question,
+            "route_text": route_text,
             "retry_count": 0,
             "has_visual": (
                 self.retrieval_agent is not None

@@ -6,7 +6,7 @@ from .preprocessing.video_loader import compute_video_hash, extract_frames
 from .preprocessing.vector_store import FaissVectorStore, FrameMetadata
 from .cache.embedding_cache import EmbeddingCache
 from .cache.vlm_cache import VLMCache
-from .agents import AgentOrchestrator, AudioRetrievalAgent, RetrievalAgent
+from .agents import AgentOrchestrator, AudioRetrievalAgent, RetrievalAgent, RouterAgent
 from .models import get_audio_models, get_models, load_config
 
 
@@ -189,8 +189,12 @@ def answer_question(
     use_cache=True,
     prefix_cache=True,
     top_k=None,
+    route_text=None,
 ):
     """Answer one question about a video, a silent video or an audio file.
+
+    route_text: what the router reads, when the question carries extra text
+    such as answer options or instructions (benchmarks pass the bare question).
 
     Models load on the first call and stay in memory for later calls in the
     same process. result["timings"] holds seconds per stage.
@@ -267,11 +271,15 @@ def answer_question(
             prefix_cache and prefix_cache_enabled(config, use_cache)
         ),
         audio_agent=audio_agent,
+        router_agent=RouterAgent(
+            force_both=config.get("audio", {}).get("force_both", False)
+        ),
     )
     result = orchestrator.run(
         question,
         vlm_cache=vlm_cache,
         vlm_cache_key=vlm_cache_key,
+        route_text=route_text,
     )
 
     timings = {"model_load": model_load, **timings, **result["timings"]}

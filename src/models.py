@@ -96,7 +96,10 @@ def get_audio_models(config: dict) -> tuple[AudioModels, float]:
     from .preprocessing.transcriber import Transcriber
 
     audio = config["audio"]
-    key = json.dumps(audio, sort_keys=True)
+    # Only settings that change the loaded models; top_k, force_both etc. do not
+    model_fields = ("whisper_model", "device", "compute_type", "beam_size",
+                    "vad_filter", "language", "text_model")
+    key = json.dumps({k: audio.get(k) for k in model_fields}, sort_keys=True)
     if key in _LOADED_AUDIO:
         return _LOADED_AUDIO[key], 0.0
 

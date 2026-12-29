@@ -56,9 +56,18 @@ class Transcriber:
         self.vad_filter = vad_filter
         self.language = language  # None = let Whisper detect it
 
-        self.model = WhisperModel(
-            model_size, device=device, compute_type=compute_type
-        )
+        try:
+            self.model = WhisperModel(
+                model_size, device=device, compute_type=compute_type
+            )
+        except (RuntimeError, ValueError) as exc:
+            if device != "cuda":
+                raise
+            # CTranslate2's CUDA build needs matching cuBLAS/cuDNN libraries,
+            # which some machines (e.g. Kaggle images) do not have
+            print(f"Whisper could not start on CUDA ({exc}); using CPU int8.")
+            self.device, self.compute_type = "cpu", "int8"
+            self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
     def settings(self):
         """Everything that changes the transcript, for the cache key."""
