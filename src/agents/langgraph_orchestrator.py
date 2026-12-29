@@ -6,7 +6,8 @@ from langgraph.graph import StateGraph, START, END
 from .router_agent import RouterAgent
 
 
-MAX_RETRIES = 2
+# One retry is enough to fix a made-up timestamp; each retry is a full Qwen call
+MAX_RETRIES = 1
 
 
 class AgentState(TypedDict, total=False):
@@ -224,7 +225,8 @@ class AgentOrchestrator:
             "critic_result": result
         }
 
-        if not result.get("verified", False):
+        # Only problems feedback can fix trigger a retry (see CriticAgent)
+        if result.get("needs_retry", False):
 
             feedback = result.get(
                 "feedback",
@@ -247,7 +249,7 @@ class AgentOrchestrator:
 
     def check_critic(self, state: AgentState):
 
-        if state["critic_result"].get("verified", False):
+        if not state["critic_result"].get("needs_retry", False):
             return "approved"
 
         if state.get("retry_count", 0) <= MAX_RETRIES:

@@ -1,13 +1,30 @@
 import re
 
+
+# Below this share of answer words found in the evidence, the answer is
+# flagged as weakly grounded (shown as a warning, never retried)
+MIN_COVERAGE = 0.25
+
+
 class CriticAgent:
+    """Checks an answer against the evidence it was given.
+
+    Two separate decisions:
+      needs_retry: a problem the reasoning agent can fix with feedback
+                   (made-up timestamps, empty answer, no evidence).
+      verified:    no such problem AND enough word overlap with the evidence.
+
+    Word overlap alone never causes a retry: correct answers often paraphrase
+    ("walks" vs "walking", "kitchen" vs "counter"), and each retry costs a
+    full Qwen call (about 11s on CPU).
+    """
 
     def run(self, reasoning_result):
 
         answer = reasoning_result["answer"]
         observations = reasoning_result["observations"]
 
-        # Combine all visual descriptions.
+        # Combine all evidence (frame descriptions and transcript chunks).
         evidence = " ".join(
             item["description"].lower()
             for item in observations
@@ -64,45 +81,34 @@ class CriticAgent:
             if not is_supported(float(t))
         ]
 
-        # Initial heuristic verification.
-        verified = (
-            coverage >= 0.25
-            and not unsupported_timestamps
-            and bool(observations)
-        )
+        # Problems worth another Qwen call, with feedback that says how to fix them
+        issues = []
 
-        # Give the Reasoning Agent guidance if verification fails.
-        feedback = None
+        if not answer.strip():
+            issues.append("The answer is empty. Answer the question.")
 
-        if not verified:
-            issues = []
+        if unsupported_timestamps:
+            issues.append(
+                "The answer includes timestamps that do not match "
+                "the available evidence. Correct or remove them."
+            )
 
-            if coverage < 0.25:
-                issues.append(
-                    "The answer contains claims with insufficient "
-                    "word overlap with the evidence. "
-                    "Use details directly supported by the evidence."
-                )
+        if not observations:
+            issues.append(
+                "No evidence is available. "
+                "Do not make unsupported claims."
+            )
 
-            if unsupported_timestamps:
-                issues.append(
-                    "The answer includes timestamps that do not match "
-                    "the available evidence. Correct or remove them."
-                )
-
-            if not observations:
-                issues.append(
-                    "No evidence is available. "
-                    "Do not make unsupported claims."
-                )
-
-            feedback = " ".join(issues)
+        needs_retry = bool(issues)
+        low_coverage = coverage < MIN_COVERAGE
 
         return {
             "answer": answer,
-            "verified": verified,
+            "verified": not needs_retry and not low_coverage,
+            "needs_retry": needs_retry,
+            "low_coverage": low_coverage,
             "evidence_coverage": round(coverage, 3),
             "unsupported_timestamps": unsupported_timestamps,
             "supporting_frames": timestamps,
-            "feedback": feedback,
+            "feedback": " ".join(issues) or None,
         }

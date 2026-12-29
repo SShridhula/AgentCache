@@ -29,7 +29,7 @@ class Models:
     load_time_sec: float
 
 
-# One entry per distinct CLIP config, so a changed config still gets its own models
+# One entry per distinct CLIP + reasoning config, so a changed config gets its own models
 _LOADED: dict[str, Models] = {}
 
 
@@ -43,7 +43,10 @@ def get_models(config: dict) -> tuple[Models, float]:
 
     The second value is 0.0 when the models were already in memory.
     """
-    key = json.dumps(config["clip"], sort_keys=True)
+    key = json.dumps(
+        {"clip": config["clip"], "reasoning": config.get("reasoning", {})},
+        sort_keys=True,
+    )
     if key in _LOADED:
         return _LOADED[key], 0.0
 
@@ -55,7 +58,9 @@ def get_models(config: dict) -> tuple[Models, float]:
         device=config["clip"]["device"],
     )
     vision_agent = VisionAgent()
-    reasoning_agent = ReasoningAgent()
+    reasoning_agent = ReasoningAgent(
+        max_new_tokens=config.get("reasoning", {}).get("max_new_tokens", 128)
+    )
     critic_agent = CriticAgent()
     load_time = time.perf_counter() - start
     print(f"All models loaded in {load_time:.1f}s.")

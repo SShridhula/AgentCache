@@ -11,6 +11,9 @@ clip:
 retrieval:
   top_k: 5
 
+reasoning:
+  max_new_tokens: 128     # Qwen answer cap (was 250); the prompt asks for 1-2 short sentences
+
 audio:
   enabled: true            # false = always answer from the frames only
   whisper_model: "base"    # tiny / base / small / medium: bigger is slower but more accurate

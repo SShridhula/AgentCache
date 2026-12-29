@@ -35,8 +35,13 @@ class ReasoningAgent:
         model_name="Qwen/Qwen2.5-1.5B-Instruct",
         device=None,
         model=None,
-        tokenizer=None
+        tokenizer=None,
+        max_new_tokens=128
     ):
+        # Writing tokens is the slow part on CPU, so answers are capped
+        # (and the prompt asks for one or two short sentences so they fit)
+        self.max_new_tokens = max_new_tokens
+
         self.device = device or (
             "cuda" if torch.cuda.is_available() else "cpu"
         )
@@ -61,6 +66,14 @@ class ReasoningAgent:
         # transformers renamed this argument from past_key_values to cache
         forward_args = inspect.signature(self.model.forward).parameters
         self._cache_arg = "cache" if "cache" in forward_args else "past_key_values"
+
+    @staticmethod
+    def trim_to_last_sentence(text):
+        """Cut text after its last full sentence, if there is one."""
+        end = max(text.rfind(mark) for mark in (". ", "! ", "? ", ".\n"))
+        if text.rstrip().endswith((".", "!", "?")):
+            return text.rstrip()
+        return text[: end + 1].rstrip() if end > 0 else text
 
     @staticmethod
     def format_evidence(item):
@@ -119,7 +132,8 @@ class ReasoningAgent:
                         f"Critic feedback:\n{feedback}\n\n"
                         if feedback else ""
                     )
-                    + "Provide a concise, corrected answer supported by the evidence."
+                    + "Provide a concise, corrected answer supported by the evidence, "
+                    "in one or two short sentences."
                 )
             }
         ]
@@ -164,7 +178,7 @@ class ReasoningAgent:
             output = self.model.generate(
                 **inputs,
                 **cache_kwargs,
-                max_new_tokens=250,
+                max_new_tokens=self.max_new_tokens,
                 do_sample=False,
                 stopping_criteria=StoppingCriteriaList([timer])
             )
@@ -181,6 +195,11 @@ class ReasoningAgent:
             skip_special_tokens=True
         )
 
+        # Hitting the cap usually means a cut-off last sentence: drop it
+        truncated = generated_tokens.shape[1] >= self.max_new_tokens
+        if truncated:
+            answer = self.trim_to_last_sentence(answer)
+
         return {
             "question": question,
             "answer": answer,
@@ -190,6 +209,7 @@ class ReasoningAgent:
                 "prompt_tokens": len(prompt_ids),
                 "reused_tokens": reused_tokens,
                 "generated_tokens": int(generated_tokens.shape[1]),
+                "truncated": int(truncated),
                 "prefill_sec": timer.first_token_at - start,
                 "decode_sec": end - timer.first_token_at,
             }

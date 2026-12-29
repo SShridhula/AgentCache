@@ -5,6 +5,7 @@ import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from src.agents import AgentOrchestrator, CriticAgent, ReasoningAgent
+from src.agents.langgraph_orchestrator import MAX_RETRIES
 
 
 class CharTokenizer:
@@ -119,13 +120,18 @@ def test_orchestrator_adds_up_stats_over_retries(agent, enabled):
         def run(self, **kwargs):
             return OBS
 
-    # The random model's answer never matches the captions, so all retries run
+    class AlwaysRetryCritic(CriticAgent):
+        # Low word overlap no longer causes retries, so force a fixable problem
+        def run(self, reasoning_result):
+            return {**super().run(reasoning_result), "needs_retry": True,
+                    "verified": False, "feedback": "Fix the timestamps."}
+
     result = AgentOrchestrator(
-        Retrieval(), Vision(), agent, CriticAgent(), use_prefix_cache=enabled
+        Retrieval(), Vision(), agent, AlwaysRetryCritic(), use_prefix_cache=enabled
     ).run("What happens?")
     stats = result["llm_stats"]
 
-    assert result["retry_count"] == 2
-    assert stats["calls"] == 3
+    assert result["retry_count"] == MAX_RETRIES == 1
+    assert stats["calls"] == MAX_RETRIES + 1
     assert (stats["reused_tokens"] > 0) == enabled
     assert stats["prefill_sec"] > 0 and stats["decode_sec"] > 0
