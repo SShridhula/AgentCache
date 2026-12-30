@@ -147,20 +147,6 @@ This run used 5 frames per question and generated answers as text. The current d
 
 To reproduce, run [`notebooks/kaggle_eval.ipynb`](notebooks/kaggle_eval.ipynb) on Kaggle, or run `python -m scripts.eval_videomme` on any GPU machine.
 
-### Single clip on a Mac
-
-Seconds per stage on an Apple silicon Mac (CPU only), for one 8-second test video with speech:
-
-| Stage | First question | Same question again |
-|---|---:|---:|
-| CLIP frame embeddings | 0.27 | 0.00 |
-| Whisper transcript | 1.34 | 0.00 |
-| SmolVLM captions (5 frames) | 5.92 | 0.00 |
-| Qwen answer | 4.05 | 2.54 |
-
-These come from a single run on a small synthetic clip, so treat them as an illustration rather than a benchmark. Part of Qwen's improvement is first-run warm-up.
-
-Prefix KV reuse speeds up reading the prompt, not writing the answer. It helps most on retries and on follow-up questions that use the same evidence.
 
 ## Configuration
 
@@ -184,13 +170,6 @@ python -m pytest tests
 ```
 
 The tests use tiny or fake models, so they need no downloads.
-
-## Limitations
-
-- Frames after the first 2 minutes are ignored by default, although the whole audio track is transcribed.
-- The router matches keywords, so an unusually worded question can be sent to the wrong kind of evidence.
-- The critic checks timestamps and word overlap. "Verified" does not guarantee that an answer is correct.
-- Cached captions and transcripts stay in `./cache` until you delete them.
 
 ## Project layout
 
