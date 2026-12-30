@@ -93,6 +93,62 @@ python -m scripts.test_kaggle_workflow --num-videos 5 --max-q 3
 
 ## Results
 
+### Video-MME on a Kaggle T4 GPU
+
+[Video-MME](https://video-mme.github.io/) is a public video question-answering benchmark. This run used a sample of it: 20 short videos (under 2 minutes each), picked evenly across the benchmark's topics, with 3 questions per video, so 60 questions in all. The hardware was one Tesla T4 GPU. The models were SmolVLM-500M, Qwen2.5-1.5B, CLIP ViT-B/32, Whisper base and bge-small.
+
+Each setting starts with an empty cache. Within a setting, a video's first question pays for frame embeddings, the transcript and new captions; its later questions can reuse them.
+
+| Setting | Mean latency | p95 | 1st question per video | Follow-up questions | Caption cache hits | Qwen prompt tokens reused | Questions that used audio | Retries |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `visual`: frames only, caches on | 15.10s | 20.43s | 17.27s | 14.02s | 14.3% | 24.3% | 0% | 0.0 |
+| `router`: frames + speech, caches on | 14.69s | 21.48s | 16.85s | 13.61s | 14.6% | 22.7% | 46.7% | 0.0 |
+| `nocache`: frames + speech, caches off | 16.96s | 20.77s | 15.08s | 17.91s | 0% | 0% | 66.7% | 0.0 |
+
+`nocache` ran on 5 of the 20 videos (15 questions). On those same 15 questions:
+
+| | Caches off | Caches on | Speed-up |
+|---|---:|---:|---:|
+| Mean latency | 16.96s | 14.16s | 1.20x |
+| Follow-up questions | 17.91s | 13.80s | 1.30x |
+
+Both runs gave the same answers on those 15 questions, so caching changed only the speed.
+
+**Mean seconds per stage:**
+
+| Stage | Caches on (`router`) | Caches off (`nocache`) |
+|---|---:|---:|
+| Frame extraction | 3.40 | 3.04 |
+| CLIP frame embeddings | 0.45 | 1.30 |
+| Whisper transcript | 0.29 | 1.14 |
+| Transcript embeddings | 0.01 | 0.02 |
+| SmolVLM captions | 8.22 | 9.19 |
+| Qwen answer | 2.23 | 2.20 |
+| Routing, retrieval and critic | 0.02 | 0.03 |
+| **Total** | **14.69** | **16.96** |
+
+The `router` column averages all 60 questions and `nocache` its 15, so compare individual stages rather than small differences in the totals.
+
+**What the numbers show:**
+
+- **The embedding and transcript caches work.** Cached CLIP embeddings cut that stage from 1.30s to 0.45s, and cached transcripts cut Whisper from 1.14s to 0.29s per question.
+- **Captions are the bottleneck.** SmolVLM takes over half of each question's time. Only about 14% of captions came from the cache, because each question retrieves mostly different frames.
+- **Frames are decoded again for every question,** at 3.4s each time, even with caching on. The cache stores frame embeddings, but not the decoded frames.
+- **There were no critic retries,** so Qwen ran once per question at about 2.2s. About a quarter of its prompt tokens were reused from the prefix KV cache.
+- **The router used speech on 47% of questions** and skipped Whisper's evidence on the rest.
+
+The next speed-ups follow from this:
+
+- Cache the decoded frames.
+- Caption frames in batches on the GPU.
+- Add frames that are spread evenly over the video. Every question on that video reuses them, which raises the caption cache hit rate.
+
+This run used 5 frames per question and generated answers as text. The current defaults are 8 CLIP frames plus 4 evenly spaced frames, with answers picked by letter score.
+
+To reproduce, run [`notebooks/kaggle_eval.ipynb`](notebooks/kaggle_eval.ipynb) on Kaggle, or run `python -m scripts.eval_videomme` on any GPU machine.
+
+### Single clip on a Mac
+
 Seconds per stage on an Apple silicon Mac (CPU only), for one 8-second test video with speech:
 
 | Stage | First question | Same question again |
@@ -102,7 +158,7 @@ Seconds per stage on an Apple silicon Mac (CPU only), for one 8-second test vide
 | SmolVLM captions (5 frames) | 5.92 | 0.00 |
 | Qwen answer | 4.05 | 2.54 |
 
-These come from a single run on a small synthetic clip, so treat them as an illustration rather than a benchmark. Part of Qwen's improvement is first-run warm-up. Accuracy and GPU results are still to come.
+These come from a single run on a small synthetic clip, so treat them as an illustration rather than a benchmark. Part of Qwen's improvement is first-run warm-up.
 
 Prefix KV reuse speeds up reading the prompt, not writing the answer. It helps most on retries and on follow-up questions that use the same evidence.
 
