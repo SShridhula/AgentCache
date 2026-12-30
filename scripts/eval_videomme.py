@@ -20,7 +20,9 @@ rerunning the same command continues where it stopped.
 
 Example (Kaggle GPU):
   python -m scripts.eval_videomme                      # 20 videos, about 0.2 GB
+  python -m scripts.eval_videomme --reasoning-model Qwen/Qwen2.5-3B-Instruct
   python -m scripts.eval_videomme --num-videos 50      # tighter accuracy numbers
+  python -m scripts.eval_videomme --answer-mode generate   # old way: read the letter from text
 """
 
 import argparse
@@ -223,7 +225,8 @@ def read_log(path):
     return rows
 
 
-def run_setting(name, items, videos, base_config, models, out_dir, max_videos=None):
+def run_setting(name, items, videos, base_config, models, out_dir, max_videos=None,
+                answer_mode="score"):
     cfg = setting_config(base_config, name, out_dir)
     if max_videos:
         keep = list(dict.fromkeys(it["videoID"] for it in items))[:max_videos]
@@ -255,13 +258,21 @@ def run_setting(name, items, videos, base_config, models, out_dir, max_videos=No
             seen_videos.add(item["videoID"])
 
             start = time.perf_counter()
+            if answer_mode == "score":
+                # Qwen scores the option letters; retrieval and the router read
+                # the bare question
+                question, options = item["question"], item["options"]
+            else:
+                # Qwen writes an answer and parse_letter reads the letter from it
+                question, options = format_prompt(item), None
             try:
                 result = answer_question(
-                    videos[item["videoID"]], format_prompt(item), cfg,
+                    videos[item["videoID"]], question, cfg,
                     models=models, use_cache=SETTINGS[name]["cache"],
                     # The router reads the bare question: the prompt's options and
                     # "explain briefly" would otherwise look like audio words
                     route_text=item["question"],
+                    options=options,
                 )
                 error = None
             except Exception as exc:  # keep going; the row records the error
@@ -274,7 +285,7 @@ def run_setting(name, items, videos, base_config, models, out_dir, max_videos=No
                        "correct": False, "parsed": False, "first_for_video": first_for_video,
                        "latency_sec": round(latency, 3)}
             else:
-                pred = parse_letter(result["answer"], item["options"])
+                pred = result.get("choice") or parse_letter(result["answer"], item["options"])
                 route = result.get("route") or {}
                 audio = result.get("audio") or {}
                 row = {
@@ -300,6 +311,7 @@ def run_setting(name, items, videos, base_config, models, out_dir, max_videos=No
                     "llm_stats": {k: round(v, 3) for k, v in result["llm_stats"].items()},
                     "timings": {k: round(v, 3) for k, v in result["timings"].items()},
                     "model_answer": result["answer"][:500],
+                    "option_probs": result.get("option_probs"),
                 }
 
             log.write(json.dumps(row) + "\n")
@@ -390,8 +402,11 @@ def report(summaries, meta):
         f"# Video-MME results ({meta['duration']} videos)",
         "",
         f"{meta['num_videos']} videos, {meta['num_questions']} questions, 4 choices "
-        f"(chance = 25%). Models: SmolVLM-500M, Qwen2.5-1.5B, CLIP ViT-B/32, "
+        f"(chance = 25%). Models: SmolVLM-500M, {meta['reasoning_model']}, CLIP ViT-B/32, "
         f"Whisper {meta['whisper']}, bge-small. GPU: {meta['gpu']}.",
+        "",
+        f"Answers: {meta['answer_mode_desc']}. Frames per question: up to "
+        f"{meta['top_k']} picked by CLIP + {meta['uniform_frames']} spread evenly over the video.",
         "",
         "| Setting | Accuracy | Mean latency | p95 | 1st question / video | Follow-ups | VLM cache hits | KV tokens reused | Used audio | Retries |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -469,6 +484,11 @@ def main():
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--audio-device", default=None, choices=["auto", "cpu", "cuda"],
                         help="Override audio.device (Whisper + bge), e.g. cpu if Whisper's CUDA libs are missing")
+    parser.add_argument("--reasoning-model", default=None,
+                        help="Override reasoning.model_name, e.g. Qwen/Qwen2.5-3B-Instruct")
+    parser.add_argument("--answer-mode", default="score", choices=["score", "generate"],
+                        help="score: pick the option letter Qwen scores highest (default); "
+                             "generate: Qwen writes an answer and the letter is read from it")
     parser.add_argument("--data-dir", default="data/videomme")
     parser.add_argument("--output-dir", default="results/videomme")
     args = parser.parse_args()
@@ -478,8 +498,6 @@ def main():
     if unknown:
         parser.error(f"unknown settings {unknown}; choose from {list(SETTINGS)}")
 
-    out_dir = Path(args.output_dir) / f"{args.duration}_{args.offset}_{args.num_videos}"
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     items = load_questions(args.duration, args.num_videos, args.offset)
     video_ids = list(dict.fromkeys(it["videoID"] for it in items))
@@ -489,6 +507,18 @@ def main():
     base_config = load_config(args.config)
     if args.audio_device:
         base_config["audio"]["device"] = args.audio_device
+    if args.reasoning_model:
+        base_config["reasoning"]["model_name"] = args.reasoning_model
+    reasoning_model = base_config["reasoning"]["model_name"]
+    retrieval = base_config["retrieval"]
+
+    # One folder per sample + model + answer mode + frame count, so a rerun with
+    # different choices starts fresh instead of resuming the old answers
+    tag = (f"{reasoning_model.split('/')[-1].lower().replace('-instruct', '')}"
+           f"_{args.answer_mode}_k{retrieval['top_k']}u{retrieval.get('uniform_frames', 0)}")
+    out_dir = Path(args.output_dir) / f"{args.duration}_{args.offset}_{args.num_videos}_{tag}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Results folder: {out_dir}")
     models, load_time = get_models(base_config)
     print(f"Models loaded in {load_time:.1f}s")
 
@@ -497,6 +527,7 @@ def main():
         rows, gpu_stats[name] = run_setting(
             name, items, videos, base_config, models, out_dir,
             max_videos=args.nocache_videos if name == "nocache" else None,
+            answer_mode=args.answer_mode,
         )
         all_rows[name] = rows
         summaries[name] = {**summarize(rows), **gpu_stats[name]}
@@ -512,6 +543,11 @@ def main():
         "duration": args.duration, "offset": args.offset,
         "num_videos": len(videos), "num_questions": len(items),
         "whisper": base_config["audio"]["whisper_model"], "gpu": gpu,
+        "reasoning_model": reasoning_model, "answer_mode": args.answer_mode,
+        "answer_mode_desc": ("the option letter Qwen scores highest (no text generated)"
+                             if args.answer_mode == "score"
+                             else "Qwen writes an answer; the option letter is read from it"),
+        "top_k": retrieval["top_k"], "uniform_frames": retrieval.get("uniform_frames", 0),
         "settings": {n: SETTINGS[n]["desc"] for n in names},
     }
 

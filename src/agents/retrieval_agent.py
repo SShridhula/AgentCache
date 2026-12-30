@@ -1,6 +1,6 @@
 class RetrievalAgent:
 
-    def __init__(self, embedder, vector_store, frames, top_k=5):
+    def __init__(self, embedder, vector_store, frames, top_k=5, uniform_frames=0):
         self.embedder = embedder
         self.vector_store = vector_store
         self.top_k = top_k
@@ -10,6 +10,17 @@ class RetrievalAgent:
             frame.frame_id: frame
             for frame in frames
         }
+
+        # Frames spread evenly over the video, added to every question's
+        # CLIP matches. CLIP finds frames that look like the question; these
+        # give whole-video questions ("what is the video about", counting,
+        # "what happens after") the rest of the story. They are the same
+        # for every question on a video, so their descriptions get cached.
+        ordered = sorted(frames, key=lambda f: f.timestamp_sec)
+        count = min(uniform_frames, len(ordered))
+        self.uniform = [
+            ordered[int((i + 0.5) * len(ordered) / count)] for i in range(count)
+        ] if count else []
 
     def run(self, question):
 
@@ -37,5 +48,15 @@ class RetrievalAgent:
                 "score": result.score,
                 "image": frame.image
             })
+
+        chosen = {item["frame_id"] for item in retrieved_frames}
+        for frame in self.uniform:
+            if frame.frame_id not in chosen:
+                retrieved_frames.append({
+                    "frame_id": frame.frame_id,
+                    "timestamp_sec": frame.timestamp_sec,
+                    "score": 0.0,  # not a CLIP match
+                    "image": frame.image
+                })
 
         return retrieved_frames

@@ -190,11 +190,14 @@ def answer_question(
     prefix_cache=True,
     top_k=None,
     route_text=None,
+    options=None,
 ):
     """Answer one question about a video, a silent video or an audio file.
 
     route_text: what the router reads, when the question carries extra text
     such as answer options or instructions (benchmarks pass the bare question).
+    options: multiple-choice options ("A. ...", "B. ..."). When given, the
+    answer is the option Qwen scores highest and result["choice"] its letter.
 
     Models load on the first call and stay in memory for later calls in the
     same process. result["timings"] holds seconds per stage.
@@ -238,7 +241,8 @@ def answer_question(
             embedder=models.embedder,
             vector_store=store,
             frames=frames,
-            top_k=top_k or config["retrieval"]["top_k"]
+            top_k=top_k or config["retrieval"]["top_k"],
+            uniform_frames=config["retrieval"].get("uniform_frames", 0),
         )
         vision_agent = models.vision_agent
 
@@ -280,6 +284,7 @@ def answer_question(
         vlm_cache=vlm_cache,
         vlm_cache_key=vlm_cache_key,
         route_text=route_text,
+        options=options,
     )
 
     timings = {"model_load": model_load, **timings, **result["timings"]}

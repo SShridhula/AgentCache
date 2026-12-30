@@ -34,7 +34,7 @@ The flow is a [LangGraph](https://github.com/langchain-ai/langgraph) graph, defi
 | Frame captions | SmolVLM-500M-Instruct |
 | Speech to text | Whisper base (faster-whisper) |
 | Transcript search | bge-small-en-v1.5 |
-| Answers | Qwen2.5-1.5B-Instruct |
+| Answers | Qwen2.5-1.5B-Instruct (3B on a GPU, via `reasoning.model_name`) |
 
 ## What is cached
 
@@ -113,7 +113,9 @@ Settings are in [`configs/default.yaml`](configs/default.yaml). The most useful 
 | Setting | Default | Effect |
 |---|---|---|
 | `video.max_frames` | 120 | At 1 frame per second, only the first 2 minutes of video are searched |
-| `retrieval.top_k` | 5 | Frames given to Qwen |
+| `retrieval.top_k` | 8 | Frames CLIP picks as closest to the question |
+| `retrieval.uniform_frames` | 4 | Frames spread evenly over the video, added for whole-video questions |
+| `reasoning.model_name` | Qwen/Qwen2.5-1.5B-Instruct | Qwen2.5-3B-Instruct answers better if you have a GPU |
 | `audio.enabled` | true | Turn off to answer from frames only |
 | `audio.whisper_model` | base | Larger models are slower but more accurate |
 | `reasoning.max_new_tokens` | 128 | Longest answer Qwen can write |

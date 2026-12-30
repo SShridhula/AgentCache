@@ -50,7 +50,8 @@ def get_models(config: dict) -> tuple[Models, float]:
     if key in _LOADED:
         return _LOADED[key], 0.0
 
-    print("Loading CLIP, VisionAgent, ReasoningAgent, and CriticAgent...")
+    print(f"Loading CLIP, SmolVLM, {config.get('reasoning', {}).get('model_name', 'Qwen')} "
+          f"and the critic...")
     start = time.perf_counter()
     embedder = CLIPEmbedder(
         model_name=config["clip"]["model_name"],
@@ -58,8 +59,10 @@ def get_models(config: dict) -> tuple[Models, float]:
         device=config["clip"]["device"],
     )
     vision_agent = VisionAgent()
+    reasoning = config.get("reasoning", {})
     reasoning_agent = ReasoningAgent(
-        max_new_tokens=config.get("reasoning", {}).get("max_new_tokens", 128)
+        model_name=reasoning.get("model_name", "Qwen/Qwen2.5-1.5B-Instruct"),
+        max_new_tokens=reasoning.get("max_new_tokens", 128),
     )
     critic_agent = CriticAgent()
     load_time = time.perf_counter() - start

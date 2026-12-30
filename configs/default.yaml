@@ -9,9 +9,13 @@ clip:
   device: "auto"           # "auto", "cpu", or "cuda"
 
 retrieval:
-  top_k: 5
+  top_k: 8                 # Frames CLIP picks as most like the question (was 5)
+  uniform_frames: 4        # Plus this many spread evenly over the video, for whole-video questions
 
 reasoning:
+  # 1.5B is the fast choice on a laptop CPU. On a GPU (Kaggle T4),
+  # Qwen/Qwen2.5-3B-Instruct (about 6 GB) answers noticeably better.
+  model_name: "Qwen/Qwen2.5-1.5B-Instruct"
   max_new_tokens: 128     # Qwen answer cap (was 250); the prompt asks for 1-2 short sentences
 
 audio:

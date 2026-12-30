@@ -15,6 +15,7 @@ class AgentState(TypedDict, total=False):
     # User input
     question: str
     route_text: str   # what the router reads (the plain question by default)
+    options: list     # multiple-choice options ("A. ..."): pick one instead of writing
 
     # Which evidence the file has
     has_visual: bool
@@ -191,13 +192,21 @@ class AgentOrchestrator:
         print("\n[Reasoning] Reasoning Agent running...")
         start = time.perf_counter()
 
-        result = self.reasoning_agent.run(
-            question=state["question"],
-            observations=state["observations"],
-            feedback=state.get("feedback"),
-            previous_answer=state.get("reasoning_result", {}).get("answer"),
-            use_prefix_cache=self.use_prefix_cache
-        )
+        if state.get("options"):
+            result = self.reasoning_agent.choose_option(
+                question=state["question"],
+                options=state["options"],
+                observations=state["observations"],
+                use_prefix_cache=self.use_prefix_cache
+            )
+        else:
+            result = self.reasoning_agent.run(
+                question=state["question"],
+                observations=state["observations"],
+                feedback=state.get("feedback"),
+                previous_answer=state.get("reasoning_result", {}).get("answer"),
+                use_prefix_cache=self.use_prefix_cache
+            )
         self._add_time("reasoning", start)
 
         for name, value in result["llm_stats"].items():
@@ -249,6 +258,11 @@ class AgentOrchestrator:
     # ----------------------------------
 
     def check_critic(self, state: AgentState):
+
+        # A picked option has no timestamps for feedback to fix, and asking
+        # again with the same evidence would pick the same letter
+        if state.get("options"):
+            return "approved"
 
         if not state["critic_result"].get("needs_retry", False):
             return "approved"
@@ -318,10 +332,13 @@ class AgentOrchestrator:
         question: str,
         vlm_cache=None,
         vlm_cache_key=None,
-        route_text=None
+        route_text=None,
+        options=None
     ):
         """route_text: what the router reads instead of the full prompt, e.g.
-        the bare question without answer options or "explain briefly"."""
+        the bare question without answer options or "explain briefly".
+        options: multiple-choice options like ["A. a dog", "B. a cat"]; the
+        answer is then the option Qwen scores highest (see choose_option)."""
 
         self._llm_stats = {
             "calls": 0,
@@ -344,6 +361,7 @@ class AgentOrchestrator:
         initial_state = {
             "question": question,
             "route_text": route_text,
+            "options": options,
             "retry_count": 0,
             "has_visual": (
                 self.retrieval_agent is not None
@@ -367,6 +385,7 @@ class AgentOrchestrator:
             return {
                 "question": question,
                 "answer": "No relevant evidence found.",
+                "choice": None,
                 "verified": False,
                 "evidence_coverage": 0,
                 "unsupported_timestamps": [],
@@ -382,6 +401,8 @@ class AgentOrchestrator:
         final_result = {
             "question": question,
             **result["critic_result"],
+            "choice": result["reasoning_result"].get("choice"),
+            "option_probs": result["reasoning_result"].get("option_probs"),
             "timeline": result["observations"],
             "route": result["route"],
 
